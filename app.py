@@ -165,7 +165,8 @@ def safe_project_path(value: str) -> str:
 def is_secret_file(path: str) -> bool:
     name = Path(path).name.lower()
     if (name.startswith(".env") and name not in {".env.example", ".env.template"}) or name in {
-        "id_rsa", "id_ed25519", "credentials.json"
+        "id_rsa", "id_ed25519", "credentials.json", "secrets.json",
+        "service-account.json", "firebase-adminsdk.json"
     }:
         return True
     if name.endswith((".pem", ".p12", ".pfx", ".key")):
@@ -311,14 +312,18 @@ class GitHubClient:
     def branch_sha(self, owner, repo, branch) -> str | None:
         try:
             return self._get(f"/repos/{owner}/{repo}/git/refs/heads/{branch}")["object"]["sha"]
-        except Exception:
-            return None
+        except requests.HTTPError as exc:
+            if exc.response is not None and exc.response.status_code == 404:
+                return None
+            raise
 
     def file_sha(self, owner, repo, path, branch) -> str | None:
         try:
             return self._get(f"/repos/{owner}/{repo}/contents/{path}?ref={branch}").get("sha")
-        except Exception:
-            return None
+        except requests.HTTPError as exc:
+            if exc.response is not None and exc.response.status_code == 404:
+                return None
+            raise
 
     def upsert_file(self, owner, repo, path, content, branch, msg):
         b64 = base64.b64encode(content.encode()).decode()
@@ -796,9 +801,11 @@ def inspect_project_files(files: dict) -> list:
     if "package.json" in files:
         try:
             package = json.loads(files["package.json"])
-            if package.get("dependencies") and not package.get("scripts", {}).get("build"):
+            scripts = package.get("scripts") or {}
+            dependencies = package.get("dependencies") or {}
+            if dependencies and not scripts.get("build"):
                 warnings.append("package.json has dependencies but no build script.")
-            if package.get("scripts", {}).get("build") and "netlify.toml" not in files:
+            if scripts.get("build") and "netlify.toml" not in files:
                 warnings.append("Add netlify.toml or configure Netlify build settings.")
         except Exception:
             warnings.append("package.json is not valid JSON.")
