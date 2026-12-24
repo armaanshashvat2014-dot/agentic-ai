@@ -710,48 +710,210 @@ STRICT RULES:
 # ─────────────────────────────────────────────
 # AGENT RUNNER
 # ─────────────────────────────────────────────
+PLANNER_SYSTEM = """You are the principal software architect for Forge AI.
+Create a realistic implementation plan for a complete, maintainable application.
+Return ONLY valid JSON:
+{"summary":"...","tech_stack":["..."],"architecture":"...","files":[{"path":"src/app.js","purpose":"..."}],"milestones":["..."]}
+Rules:
+- Match the complexity requested. Simple apps may need 4-7 files; substantial apps commonly need 10-24 purposeful files.
+- Include essential screens, reusable components, state/data services, responsive styling, configuration, and README.
+- Include backend/serverless files when needed; secrets must only be read from server environment variables.
+- For React/Vite include package.json, index.html, vite.config, src entry files, and netlify.toml.
+- Avoid placeholder-only pages, lorem ipsum, fake buttons, and non-functional controls.
+- Use unique relative paths; no binary assets. Return JSON only."""
+
+
+def parse_ai_json(raw: str) -> dict:
+    text = str(raw or "").strip()
+    fence = chr(96) * 3
+    if text.startswith(fence):
+        text = text[len(fence):]
+        if text.lower().startswith("json"):
+            text = text[4:]
+        text = text.strip()
+        if text.endswith(fence):
+            text = text[:-len(fence)].strip()
+    try:
+        value = json.loads(text)
+    except json.JSONDecodeError:
+        first = text.find("{")
+        last = text.rfind("}")
+        if first < 0 or last <= first:
+            raise
+        value = json.loads(text[first:last + 1])
+    if not isinstance(value, dict):
+        raise ValueError("AI response must be a JSON object.")
+    return value
+
+
+def ask_ai_json(ai, system: str, user: str, label: str) -> dict:
+    raw = ai.ask(system, user, max_tokens=8192)
+    try:
+        return parse_ai_json(raw)
+    except Exception:
+        repair_prompt = (
+            "Convert the following response into one valid JSON object. "
+            "Preserve code strings. Return JSON only.\n\n" + str(raw)[:45000]
+        )
+        return parse_ai_json(ai.ask("You are a strict JSON repair tool.", repair_prompt))
+
+
+def validate_agent_actions(actions: list, allowed_paths=None) -> list:
+    if not isinstance(actions, list) or not actions or len(actions) > 100:
+        raise ValueError("The builder returned an empty or oversized action list.")
+    allowed = set(allowed_paths) if allowed_paths is not None else None
+    validated, seen = [], set()
+    for action in actions:
+        if not isinstance(action, dict):
+            continue
+        kind = action.get("type")
+        if kind not in ("create", "edit", "delete"):
+            continue
+        path = safe_project_path(action.get("path", ""))
+        if allowed is not None and path not in allowed:
+            continue
+        if path in seen:
+            raise ValueError("Duplicate file action: " + path)
+        seen.add(path)
+        item = {"type": kind, "path": path}
+        if kind != "delete":
+            content = action.get("content")
+            if not isinstance(content, str):
+                raise ValueError("Missing complete file content for " + path)
+            if len(content.encode("utf-8")) > 2_000_000:
+                raise ValueError("Generated file exceeds 2 MB: " + path)
+            item["content"] = content
+        validated.append(item)
+    if not validated:
+        raise ValueError("No valid file actions were returned.")
+    return validated
+
+
+def inspect_project_files(files: dict) -> list:
+    warnings = []
+    entries = ("index.html", "public/index.html", "src/main.tsx", "src/main.jsx")
+    if files and not any(path in files for path in entries):
+        warnings.append("No obvious application entry point was found.")
+    if "package.json" in files:
+        try:
+            package = json.loads(files["package.json"])
+            if package.get("dependencies") and not package.get("scripts", {}).get("build"):
+                warnings.append("package.json has dependencies but no build script.")
+            if package.get("scripts", {}).get("build") and "netlify.toml" not in files:
+                warnings.append("Add netlify.toml or configure Netlify build settings.")
+        except Exception:
+            warnings.append("package.json is not valid JSON.")
+    if files and "README.md" not in files:
+        warnings.append("A README with setup and deployment instructions is recommended.")
+    return warnings
+
+
 def run_agent(ai, vfs, task, existing_files=None, scrape_context=None) -> dict:
-    parts = []
+    existing_files = existing_files or {}
+    current_manifest = [{"path": p, "purpose": "Existing project file"} for p in sorted(existing_files)]
+    context_parts = []
     if scrape_context:
-        parts.append(f"SCRAPED PAGE — study every detail to clone and upgrade:\n\n{scrape_context}")
+        context_parts.append("REFERENCE WEBSITE:\n" + scrape_context[:20000])
     if existing_files:
-        snippets = [f"### {p}\n```\n{c}\n```" for p, c in existing_files.items()]
-        parts.append("CURRENT PROJECT FILES (full content — preserve everything not mentioned):\n\n"
-                     + "\n\n".join(snippets))
+        snippets = []
+        budget = 18000
+        for path, content in existing_files.items():
+            if budget <= 0:
+                break
+            snippet = content[:min(5000, budget)]
+            snippets.append("FILE " + path + ":\n" + snippet)
+            budget -= len(snippet)
+        context_parts.append("CURRENT PROJECT CONTENT:\n" + "\n\n".join(snippets))
+    context = "\n\n".join(context_parts)
 
-    ctx = ("\n\n" + "\n\n".join(parts)) if parts else ""
+    plan = ask_ai_json(
+        ai, PLANNER_SYSTEM,
+        "USER REQUEST:\n" + task + "\n\nEXISTING FILES:\n" +
+        json.dumps(current_manifest, ensure_ascii=False) + "\n\n" + context +
+        "\n\nCreate the architecture plan.",
+        "architecture plan",
+    )
+    raw_plan = plan.get("files", [])
+    if not isinstance(raw_plan, list):
+        raise ValueError("The architecture plan has no valid file manifest.")
+    file_plan, seen = [], set()
+    for entry in raw_plan:
+        if isinstance(entry, str):
+            entry = {"path": entry, "purpose": "Application file"}
+        if not isinstance(entry, dict) or not entry.get("path"):
+            continue
+        path = safe_project_path(entry["path"])
+        if path in seen:
+            continue
+        seen.add(path)
+        file_plan.append({"path": path, "purpose": str(entry.get("purpose", "Application file"))[:400]})
+        if len(file_plan) >= 24:
+            break
+    if not file_plan:
+        raise ValueError("The architecture plan did not specify any files.")
 
-    if existing_files:
-        user_msg = (f"TASK: {task}{ctx}\n\n"
-                    "Return ONLY changed files with FULL new content. Preserve everything else.")
-    else:
-        user_msg = f"TASK: {task}{ctx}\n\nBuild from scratch. Return the complete project JSON."
+    manifest_text = json.dumps(file_plan, ensure_ascii=False, indent=2)
+    all_actions = []
+    batch_size = 3
+    for offset in range(0, len(file_plan), batch_size):
+        batch = file_plan[offset:offset + batch_size]
+        allowed = [entry["path"] for entry in batch]
+        current = "\n\n".join(
+            "EXISTING FILE " + path + ":\n" + existing_files[path][:12000]
+            for path in allowed if path in existing_files
+        )
+        batch_system = AGENT_SYSTEM + """
+BATCH CONTRACT:
+Return only valid JSON with summary, tech_stack, and actions.
+Create/edit ONLY the exact paths listed in TARGET FILES.
+Return complete file contents, never snippets or ellipses.
+Respect the full manifest, imports, exports, types, and shared design system.
+Make every visible control functional. Self-review syntax, imports, mobile layout,
+accessibility, performance, and security before responding. Never include secrets.
+"""
+        batch_user = (
+            "USER REQUEST:\n" + task +
+            "\n\nARCHITECTURE:\n" + str(plan.get("architecture", "")) +
+            "\n\nMILESTONES:\n" + json.dumps(plan.get("milestones", []), ensure_ascii=False) +
+            "\n\nFULL FILE MANIFEST:\n" + manifest_text +
+            "\n\nTARGET FILES:\n" + json.dumps(batch, ensure_ascii=False) +
+            "\n\nEXISTING TARGET CONTENT:\n" + current +
+            "\n\nREFERENCE WEBSITE:\n" + (scrape_context[:10000] if scrape_context else "None") +
+            "\n\nReturn complete actions for every target file."
+        )
+        result = ask_ai_json(ai, batch_system, batch_user, "file batch")
+        actions = validate_agent_actions(result.get("actions", []), allowed)
+        produced = {a["path"] for a in actions if a["type"] != "delete"}
+        missing = [p for p in allowed if p not in produced and p not in existing_files]
+        if missing:
+            retry = ask_ai_json(
+                ai, batch_system,
+                "The previous response omitted these files: " + json.dumps(missing) +
+                "\n\nUser request: " + task +
+                "\n\nArchitecture: " + str(plan.get("architecture", "")) +
+                "\n\nManifest: " + manifest_text +
+                "\n\nReturn complete create actions for every missing file.",
+                "missing-file completion",
+            )
+            actions.extend(validate_agent_actions(retry.get("actions", []), missing))
+        all_actions.extend(actions)
 
-    raw = ai.ask(AGENT_SYSTEM, user_msg, max_tokens=8192)
-    raw = raw.strip()
+    # Apply only after all batches have passed validation.
+    final_by_path = {action["path"]: action for action in all_actions}
+    final_actions = list(final_by_path.values())
+    for action in final_actions:
+        if action["type"] == "delete":
+            vfs.delete(action["path"])
+        else:
+            vfs.write(action["path"], action["content"])
 
-    # Strip accidental fences
-    if raw.startswith("```"):
-        raw = raw.split("```")[1]
-        if raw.startswith("json"): raw = raw[4:]
-        raw = raw.strip()
-    if raw.endswith("```"):
-        raw = raw[:-3].strip()
-
-    parsed = json.loads(raw)
-
-    for action in parsed.get("actions", []):
-        t = action.get("type")
-        path = action.get("path", "").lstrip("/")
-        content = action.get("content", "")
-        if isinstance(content, str):
-            content = content.replace("FORGE_AI_KEY_PLACEHOLDER", AI_KEY)
-        if t in ("create", "edit"):
-            vfs.write(path, content)
-        elif t == "delete":
-            vfs.delete(path)
-
-    return parsed
+    return {
+        "summary": plan.get("summary", "Application generated."),
+        "tech_stack": plan.get("tech_stack", []),
+        "actions": final_actions,
+        "plan": plan,
+        "warnings": inspect_project_files(dict(vfs.files)),
+    }
 
 
 # ─────────────────────────────────────────────
