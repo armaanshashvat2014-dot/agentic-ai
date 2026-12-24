@@ -808,7 +808,7 @@ def inspect_project_files(files: dict) -> list:
     return warnings
 
 
-def run_agent(ai, vfs, task, existing_files=None, scrape_context=None) -> dict:
+def run_agent(ai, vfs, task, existing_files=None, scrape_context=None, progress_fn=None) -> dict:
     existing_files = existing_files or {}
     current_manifest = [{"path": p, "purpose": "Existing project file"} for p in sorted(existing_files)]
     context_parts = []
@@ -834,6 +834,8 @@ def run_agent(ai, vfs, task, existing_files=None, scrape_context=None) -> dict:
         "architecture plan",
     )
     raw_plan = plan.get("files", [])
+    if progress_fn:
+        progress_fn("Architecture planned: " + str(len(raw_plan) if isinstance(raw_plan, list) else 0) + " candidate files.")
     if not isinstance(raw_plan, list):
         raise ValueError("The architecture plan has no valid file manifest.")
     file_plan, seen = [], set()
@@ -897,6 +899,9 @@ accessibility, performance, and security before responding. Never include secret
             )
             actions.extend(validate_agent_actions(retry.get("actions", []), missing))
         all_actions.extend(actions)
+        if progress_fn:
+            progress_fn("Generated batch " + str(offset // batch_size + 1) + " of " +
+                        str((len(file_plan) + batch_size - 1) // batch_size) + ".")
 
     # Apply only after all batches have passed validation.
     final_by_path = {action["path"]: action for action in all_actions}
@@ -1327,11 +1332,15 @@ with main_tabs[0]:
 
                 existing = dict(vfs.files) if "✏️ Edit" in mode and vfs.list_files() else None
 
-                with st.spinner("⚡ Forge is building…"):
+                with st.status("🧭 Planning and building your app…", expanded=True) as build_status:
                     try:
-                        result = run_agent(ai, vfs, user_text,
-                                           existing_files=existing,
-                                           scrape_context=scrape_ctx)
+                        result = run_agent(
+                            ai, vfs, user_text,
+                            existing_files=existing,
+                            scrape_context=scrape_ctx,
+                            progress_fn=lambda message: build_status.write(message),
+                        )
+                        build_status.update(label="Application generation complete", state="complete")
                     except json.JSONDecodeError as e:
                         err = f"AI returned invalid JSON — try rephrasing. ({e})"
                         active_proj()["chat_history"].append({"role": "assistant", "content": err})
@@ -1348,6 +1357,13 @@ with main_tabs[0]:
                 stack    = result.get("tech_stack", [])
 
                 log = [f"✅ {summary}", ""]
+                plan_data = result.get("plan", {})
+                if plan_data.get("architecture"):
+                    log.append("🧭 Architecture: " + str(plan_data["architecture"]))
+                if plan_data.get("files"):
+                    log.append("📦 Planned files: " + str(len(plan_data["files"])))
+                for warning in result.get("warnings", []):
+                    log.append("⚠️ " + warning)
                 for a in actions:
                     icon = {"create": "➕", "edit": "✏️", "delete": "🗑"}.get(a.get("type"), "•")
                     log.append(f"{icon}  {a.get('path','?')}")
@@ -1621,6 +1637,7 @@ with main_tabs[3]:
                     owner=owner, repo=repo_name, files=dict(vfs.files),
                     branch=target, commit_msg=gh_msg or "⚡ Forge AI — update",
                     create_pr_to=pr_to, enable_pages=gh_pages_on,
+                    private=gh_private,
                     log_fn=lambda m: gh_log_lines.append(m),
                 )
                 active_proj()["github_repo"] = repo_name
