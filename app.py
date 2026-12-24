@@ -1139,8 +1139,9 @@ def init_state():
 
     st.session_state.setdefault("selected_file", None)
     st.session_state.setdefault("last_scrape_url", "")
-    st.session_state.setdefault("github_token", "")
-    st.session_state.setdefault("netlify_token", os.getenv("NETLIFY_AUTH_TOKEN", ""))
+    # Deployment credentials are read from hosting secrets, never entered in the UI.
+    st.session_state["github_token"] = os.getenv("GITHUB_TOKEN", "")
+    st.session_state["netlify_token"] = os.getenv("NETLIFY_AUTH_TOKEN", "")
     st.session_state.setdefault("gh_log", [])
 
 
@@ -1172,8 +1173,15 @@ st.markdown("""
 <style>
 @import url('https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;600&family=Syne:wght@400;700;800&display=swap');
 
-html, body, [data-testid="stAppViewContainer"] { background:#0a0a0f !important; color:#e8e6e3 !important; }
-[data-testid="stSidebar"] { background:#0d0d14 !important; border-right:1px solid #1e1e2e !important; }
+html, body, .stApp, [data-testid="stApp"], [data-testid="stAppViewContainer"],
+[data-testid="stMain"], [data-testid="stMainBlockContainer"] {
+    background:#000000 !important; color:#e8e6e3 !important;
+}
+[data-testid="stSidebar"] { background:#050505 !important; border-right:1px solid #1e1e1e !important; }
+/* Keep the app canvas clean. Streamlit Community Cloud's outer hosting controls
+   are rendered outside the app and cannot be removed by app CSS. */
+[data-testid="stHeader"], [data-testid="stToolbar"], [data-testid="stDecoration"],
+#MainMenu, footer { visibility:hidden !important; height:0 !important; }
 h1,h2,h3 { font-family:'Syne',sans-serif !important; letter-spacing:-0.02em; }
 code,pre,.stCode { font-family:'IBM Plex Mono',monospace !important; font-size:12px !important; }
 
@@ -1533,15 +1541,9 @@ with main_tabs[0]:
 
 # ─── TAB 2 : PREVIEW ─────────────────────────
 with main_tabs[1]:
-    netlify_token = st.text_input(
-        "Netlify personal access token",
-        type="password",
-        value=st.session_state.get("netlify_token", os.getenv("NETLIFY_AUTH_TOKEN", "")),
-        placeholder="Paste a Netlify token",
-        help="Create a token in Netlify user settings. It stays in this session and is sent only to Netlify.",
-        key="netlify_token_input",
-    )
-    st.session_state["netlify_token"] = netlify_token
+    netlify_token = os.getenv("NETLIFY_AUTH_TOKEN", "")
+    if not netlify_token:
+        st.caption("Netlify publishing is available when NETLIFY_AUTH_TOKEN is configured in the app's hosting secrets.")
     st.caption("Direct ZIP publishing expects deploy-ready static files. For React/Vite projects, export to GitHub and connect that repository to Netlify so Netlify can run the build command.")
 
     preview_html = active_proj().get("last_preview_html")
@@ -1658,17 +1660,9 @@ with main_tabs[3]:
     st.markdown("### 🐙 GitHub Sync")
     st.caption("Push to GitHub and optionally host free on GitHub Pages.")
 
-    gh_token = st.text_input(
-        "GitHub Personal Access Token",
-        type="password",
-        value=st.session_state.get("github_token", ""),
-        placeholder="ghp_xxxx",
-        help="Settings → Developer settings → Personal access tokens → Fine-grained. Needs: Contents + Pages write.",
-        key="gh_token_in",
-    )
-    if gh_token != st.session_state.get("github_token", ""):
-        st.session_state["github_token"] = gh_token
-
+    gh_token = os.getenv("GITHUB_TOKEN", "")
+    if not gh_token:
+        st.caption("GitHub export is ready when GITHUB_TOKEN is configured in the app's hosting secrets. No token is entered or displayed in Forge.")
     if gh_token:
         try:
             _gh_check = GitHubClient(gh_token)
@@ -1723,7 +1717,7 @@ with main_tabs[3]:
         use_container_width=True,
         disabled=not (gh_token and gh_repo_in and vfs.list_files()),
     )
-    if not gh_token:    st.caption("↑ Enter your GitHub token.")
+    if not gh_token:    st.caption("↑ Configure GITHUB_TOKEN in hosting secrets to enable secure GitHub export.")
     elif not gh_repo_in: st.caption("↑ Enter a repository name.")
     elif not vfs.list_files(): st.caption("↑ Build something first.")
 
@@ -1796,15 +1790,13 @@ with main_tabs[3]:
                 unsafe_allow_html=True,
             )
 
-    with st.expander("📖 Token setup guide"):
+    with st.expander("🔐 Secure deployment setup"):
         st.markdown("""
-**Fine-grained token (recommended):**
-1. github.com → Settings → Developer settings → Personal access tokens → Fine-grained
-2. Set expiry (90 days)
-3. Repository permissions: **Contents** Read+Write, **Pages** Read+Write, **Pull requests** Read+Write
-4. Paste above
+Add these secrets in your Streamlit hosting settings (do not paste them into chat or project files):
+- `GITHUB_TOKEN`: GitHub access with repository Contents read/write, Pages read/write, and Pull requests read/write if using PRs.
+- `NETLIFY_AUTH_TOKEN`: Netlify personal access token for publishing.
 
-Token is stored in your browser session only — never sent anywhere except GitHub API.
+Forge reads these only on the server. The token entry boxes have been removed from the interface.
         """)
 
 
