@@ -235,17 +235,17 @@ class VirtualFS:
 
         def local_path(reference: str) -> str | None:
             clean = reference.split("?", 1)[0].split("#", 1)[0]
-            clean = clean.lstrip("./").lstrip("/")
-            if clean in files:
-                return clean
-            return None
+            clean = posixpath.normpath(clean.lstrip("/"))
+            if clean == ".." or clean.startswith("../"):
+                return None
+            return clean if clean in files else None
 
         def sub_css(match):
             path = local_path(match.group(1))
             return f"<style>{files[path]}</style>" if path else match.group(0)
 
         html = re.sub(
-            r'<link[^>]*href=["\\']([^"\\']+\\.css)(?:\\?[^"\\']*)?["\\'][^>]*/?>',
+            r"""<link[^>]*href=["']([^"']+\.css)(?:\?[^"']*)?["'][^>]*/?>""",
             sub_css, html, flags=re.I
         )
 
@@ -256,8 +256,13 @@ class VirtualFS:
 
         def resolve_module(importer: str, specifier: str) -> str | None:
             relative = posixpath.normpath(
-                posixpath.join(posixpath.dirname(importer), specifier.split("?", 1)[0].split("#", 1)[0])
+                posixpath.join(
+                    posixpath.dirname(importer),
+                    specifier.split("?", 1)[0].split("#", 1)[0]
+                )
             )
+            if relative == ".." or relative.startswith("../"):
+                return None
             candidates = [relative]
             if not posixpath.splitext(relative)[1]:
                 candidates.extend(relative + ext for ext in (".js", ".mjs"))
@@ -265,7 +270,7 @@ class VirtualFS:
             return next((candidate for candidate in candidates if candidate in modules), None)
 
         import_pattern = re.compile(
-            r'((?:\\bfrom\\s*|\\bimport\\s*(?:\\(\\s*)?)["\\'])(\\.{1,2}/[^"\\']+)(["\\'])'
+            r"""((?:\bfrom\s*|\bimport\s*(?:\(\s*)?)["'])(\.{1,2}/[^"']+)(["'])"""
         )
         module_data = {}
         for path, source in modules.items():
@@ -281,20 +286,19 @@ class VirtualFS:
 
         def sub_script(match):
             attrs = (match.group(1) or "") + (match.group(3) or "")
-            reference = match.group(2)
-            path = local_path(reference)
+            path = local_path(match.group(2))
             if not path:
                 return match.group(0)
-            is_module = bool(re.search(r'\\btype\\s*=\\s*["\\']module["\\']', attrs, re.I))
+            is_module = bool(re.search(r"""\btype\s*=\s*["']module["']""", attrs, re.I))
             if is_module:
                 if path not in modules:
                     return match.group(0)
                 return '<script type="module">import "__forge__/' + path + '";</script>'
-            clean_attrs = re.sub(r'\\bsrc\\s*=\\s*["\\'][^"\\']+["\\']', "", attrs, flags=re.I)
+            clean_attrs = re.sub(r"""\bsrc\s*=\s*["'][^"']+["']""", "", attrs, flags=re.I)
             return "<script" + clean_attrs + ">" + files[path] + "</script>"
 
         html = re.sub(
-            r'<script\\b([^>]*)\\bsrc=["\\']([^"\\']+\\.m?js)(?:\\?[^"\\']*)?["\\']([^>]*)>\\s*</script>',
+            r"""<script\b([^>]*)\bsrc=["']([^"']+\.m?js)(?:\?[^"']*)?["']([^>]*)>\s*</script>""",
             sub_script, html, flags=re.I
         )
 
@@ -302,7 +306,7 @@ class VirtualFS:
             import_map = '<script type="importmap">' + json.dumps(
                 {"imports": module_data}, separators=(",", ":")
             ) + "</script>"
-            head_match = re.search(r"<head\\b[^>]*>", html, flags=re.I)
+            head_match = re.search(r"""<head\b[^>]*>""", html, flags=re.I)
             if head_match:
                 insert_at = head_match.end()
                 html = html[:insert_at] + import_map + html[insert_at:]
