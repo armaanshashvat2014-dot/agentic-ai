@@ -683,16 +683,13 @@ When editing an existing project you receive COMPLETE current file contents.
 ══════════════════════════════════════════════
 AI-POWERED APP PATTERN
 ══════════════════════════════════════════════
-Endpoint: POST https://raujzsawwpmixwlcgcgs.supabase.co/functions/v1/public-ai-api
-Headers : { "Authorization": "Bearer FORGE_AI_KEY_PLACEHOLDER", "Content-Type": "application/json" }
-Body    : { "messages": [...conversationHistory] }
-
-ALWAYS inject a strong persona system prompt as the FIRST two messages:
-  { role: "user",      content: "You are [AppName]. [Persona rules]. NEVER do web searches..." }
-  { role: "assistant", content: "Understood. I am [AppName], ready to [purpose]." }
-  ...then append real conversation history...
-
-Never place API keys, access tokens, passwords, or private credentials in browser code or generated files. For AI/backend integrations, generate a server-side proxy or serverless function that reads the secret from an environment variable. In static-only projects, use an explicit placeholder and document the required secure backend configuration. Never inject Forge's own API key into generated project files."""
+SECURE AI / BACKEND INTEGRATION PATTERN
+- Never call Forge's private AI endpoint directly from browser code.
+- If an app needs AI, create a server-side API route or Netlify Function that reads COMPLEX_AI_KEY from the hosting provider's environment variables.
+- The server-side function may call https://raujzsawwpmixwlcgcgs.supabase.co/functions/v1/public-ai-api with Authorization: Bearer <server-side environment variable>.
+- The browser calls only the app's own server-side route. Validate input, limit payload sizes, and return safe errors.
+- Never embed Forge's API key, Netlify tokens, GitHub tokens, or any secret in generated source, HTML, or downloadable files.
+- If a backend cannot be deployed in the selected target, provide a clearly documented integration placeholder rather than a client-side secret."""
 
 CHAT_SYSTEM = """You are Forge AI — a sharp, smart, senior-engineer assistant inside the Forge web app builder.
 
@@ -947,8 +944,17 @@ def publish_netlify(vfs: VirtualFS, token: str, site_id: str | None = None) -> d
         raise RuntimeError(f"Netlify API returned {response.status_code}: {response.text[:1200]}")
 
     data = response.json()
-    returned_site_id = data.get("site_id") or data.get("id") or site_id
+    returned_site_id = site_id or data.get("site_id") or data.get("id")
     url = data.get("ssl_url") or data.get("url") or data.get("deploy_url")
+    if not url and returned_site_id:
+        site_response = requests.get(
+            f"https://api.netlify.com/api/v1/sites/{returned_site_id}",
+            headers={"Authorization": f"Bearer {token.strip()}"},
+            timeout=30,
+        )
+        if site_response.ok:
+            site_data = site_response.json()
+            url = site_data.get("ssl_url") or site_data.get("url")
     if not url and data.get("subdomain"):
         url = f"https://{data['subdomain']}.netlify.app"
     if not returned_site_id or not url:
@@ -956,7 +962,7 @@ def publish_netlify(vfs: VirtualFS, token: str, site_id: str | None = None) -> d
     return {
         "url": url,
         "site_id": returned_site_id,
-        "deploy_id": data.get("deploy_id") or data.get("id"),
+        "deploy_id": data.get("deploy_id") or (data.get("id") if site_id else None),
         "method": "Netlify API",
         "admin_url": data.get("admin_url"),
     }
