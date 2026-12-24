@@ -738,10 +738,11 @@ DATA TABLE with sort + filter + pagination:
 ══════════════════════════════════════════════
 STACK SELECTION — CHOOSE FOR THE PRODUCT, NOT FOR CONVENIENCE
 ══════════════════════════════════════════════
-- Small static sites: semantic HTML, modular CSS, and vanilla ES modules.
-- Complex interactive products: React + TypeScript + Vite is allowed and encouraged when it materially improves architecture.
-- Use npm packages when they solve a real need (routing, charts, validation, state, testing, UI primitives).
-- For Vite/React projects include package.json, vite.config, src/, public/, and production-ready Netlify configuration.
+- DEFAULT DELIVERY FORMAT: produce a directly previewable, deploy-ready static web app using index.html, style.css, and app.js (plus focused feature .js files when useful). This is the required default even for feature-rich dashboards, portals, CRUD apps, games, and multi-screen interfaces.
+- Use browser-native HTML/CSS/JavaScript by default. Prefer classic <script defer src="app.js"></script> and ordinary local CSS links; do not require npm, a bundler, a dev server, or a compile step for the default output.
+- Build complex interactions with well-structured vanilla JavaScript, reusable components/functions, localStorage/IndexedDB where appropriate, and clear service modules. Avoid bare npm package imports in the default previewable app.
+- Choose React + TypeScript + Vite ONLY when the user explicitly requests React/Vite/TypeScript, or an existing project already uses that stack and must be preserved.
+- For explicitly requested Vite/React projects include package.json, vite.config, src/, public/, and production-ready Netlify configuration. Clearly label source as requiring a build; never present an unbuilt source project as a working preview.
 - For server features include clearly separated serverless functions and safe environment-variable access.
 - Use reusable components, domain modules, typed data contracts where appropriate, and clear separation of UI, state, and services.
 - Never pretend source files are production-built output. Explain that Git-connected Netlify deployment must run the project's build command when required.
@@ -792,7 +793,10 @@ Rules:
 - Match the complexity requested. Simple apps may need 4-7 files; substantial apps commonly need 10-24 purposeful files.
 - Include essential screens, reusable components, state/data services, responsive styling, configuration, and README.
 - Include backend/serverless files when needed; secrets must only be read from server environment variables.
-- For React/Vite include package.json, index.html, vite.config, src entry files, and netlify.toml.
+- DEFAULT: plan a directly previewable static web app using index.html, style.css, app.js, and focused browser-native JavaScript files. This applies even to complex interactive apps unless the user explicitly requests React, Vite, TypeScript, or an existing framework must be preserved.
+- Do not add package.json, Vite, JSX/TSX, npm dependencies, build tools, or bare package imports for the default static app. Use standard browser APIs and classic deferred scripts so Forge's embedded preview can run the app immediately.
+- The index.html must include meaningful visible initial content in its body, link the stylesheet correctly, and load the actual app entry script. Never output an empty shell, an empty mount div, or a page that depends on a bundler to show content.
+- Use React/Vite only when explicitly requested or required to preserve an existing framework project; then include package.json, index.html, vite.config, src entry files, and netlify.toml, and clearly mark that embedded preview needs a build.
 - Avoid placeholder-only pages, lorem ipsum, fake buttons, and non-functional controls.
 - Use unique relative paths; no binary assets. Return JSON only."""
 
@@ -1608,7 +1612,9 @@ with main_tabs[1]:
 
         st.divider()
         if needs_framework_build:
-            st.info("The embedded preview cannot compile this framework project. Use the GitHub export and Netlify's Git-connected build to preview the compiled app.")
+            st.warning("This project uses React/Vite source and has not been built. A blank preview is expected until the framework is compiled. Push to GitHub and connect Netlify, or ask Forge to rebuild this as a directly previewable HTML/CSS/JavaScript app.")
+        elif not re.search(r"<body\\b[^>]*>[\\s\\S]*?\\S[\\s\\S]*?</body>", preview_html, re.I):
+            st.error("The generated HTML has no visible body content. The build is incomplete; ask Forge to repair the page before publishing.")
         else:
             st.components.v1.html(preview_html, height=700, scrolling=True)
 
