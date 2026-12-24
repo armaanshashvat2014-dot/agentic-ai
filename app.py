@@ -7,7 +7,7 @@ import zipfile
 import io
 import base64
 import hashlib
-import html
+import html as html_lib
 import time
 from pathlib import Path
 from urllib.parse import urljoin
@@ -1253,7 +1253,7 @@ with main_tabs[0]:
             f'<div style="background:{bg};border-radius:10px;padding:10px 14px;'
             f'max-width:82%;font-family:IBM Plex Mono,monospace;font-size:13px;'
             f'color:#e8e6e3;line-height:1.6;white-space:pre-wrap;">'
-            f'{icon}&nbsp; {html.escape(str(msg["content"]))}'
+            f'{icon}&nbsp; {html_lib.escape(str(msg["content"]))}'
             f'</div></div>',
             unsafe_allow_html=True,
         )
@@ -1278,7 +1278,7 @@ with main_tabs[0]:
 
     if scrape_url_val.strip():
         st.markdown(
-            f'<span class="scrape-badge">🔍 Will scrape: {html.escape(scrape_url_val.strip()[:70])}</span>',
+            f'<span class="scrape-badge">🔍 Will scrape: {html_lib.escape(scrape_url_val.strip()[:70])}</span>',
             unsafe_allow_html=True,
         )
 
@@ -1431,7 +1431,7 @@ with main_tabs[0]:
         with st.expander("Build Log", expanded=False):
             st.markdown(
                 '<div class="build-log">'
-                + "<br>".join("› " + html.escape(str(line)) for line in active_proj()["build_log"][-80:])
+                + "<br>".join("› " + html_lib.escape(str(line)) for line in active_proj()["build_log"][-80:])
                 + "</div>",
                 unsafe_allow_html=True,
             )
@@ -1690,7 +1690,7 @@ with main_tabs[3]:
         with st.expander("Push log", expanded=True):
             st.markdown(
                 '<div class="build-log">'
-                + "<br>".join("› " + html.escape(str(line)) for line in st.session_state["gh_log"])
+                + "<br>".join("› " + html_lib.escape(str(line)) for line in st.session_state["gh_log"])
                 + "</div>",
                 unsafe_allow_html=True,
             )
@@ -1723,6 +1723,6 @@ with main_tabs[4]:
                 f'<div style="background:{color};border-radius:8px;padding:10px 14px;'
                 f'margin:6px 0;font-family:IBM Plex Mono,monospace;font-size:13px;'
                 f'color:#e8e6e3;text-align:{align};">'
-                f'{icon}&nbsp;&nbsp;{html.escape(str(text))}</div>',
+                f'{icon}&nbsp;&nbsp;{html_lib.escape(str(text))}</div>',
                 unsafe_allow_html=True,
             )
