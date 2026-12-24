@@ -7,6 +7,7 @@ import zipfile
 import io
 import base64
 import hashlib
+import posixpath
 import html as html_lib
 import time
 from pathlib import Path
@@ -230,18 +231,83 @@ class VirtualFS:
         return None
 
     def inject_css_js(self, html: str) -> str:
-        def sub_css(m):
-            href = m.group(1)
-            css = self.files.get(href) or self.files.get(href.lstrip("./"))
-            return f"<style>{css}</style>" if css else m.group(0)
+        files = self.files
 
-        def sub_js(m):
-            src = m.group(1)
-            js = self.files.get(src) or self.files.get(src.lstrip("./"))
-            return f"<script>{js}</script>" if js else m.group(0)
+        def local_path(reference: str) -> str | None:
+            clean = reference.split("?", 1)[0].split("#", 1)[0]
+            clean = clean.lstrip("./").lstrip("/")
+            if clean in files:
+                return clean
+            return None
 
-        html = re.sub(r'<link[^>]*href=["\']([^"\']+\.css)["\'][^>]*/?>',  sub_css, html)
-        html = re.sub(r'<script[^>]+src=["\']([^"\']+\.js)["\'][^>]*></script>', sub_js, html)
+        def sub_css(match):
+            path = local_path(match.group(1))
+            return f"<style>{files[path]}</style>" if path else match.group(0)
+
+        html = re.sub(
+            r'<link[^>]*href=["\\']([^"\\']+\\.css)(?:\\?[^"\\']*)?["\\'][^>]*/?>',
+            sub_css, html, flags=re.I
+        )
+
+        modules = {
+            path: content for path, content in files.items()
+            if path.endswith((".js", ".mjs"))
+        }
+
+        def resolve_module(importer: str, specifier: str) -> str | None:
+            relative = posixpath.normpath(
+                posixpath.join(posixpath.dirname(importer), specifier.split("?", 1)[0].split("#", 1)[0])
+            )
+            candidates = [relative]
+            if not posixpath.splitext(relative)[1]:
+                candidates.extend(relative + ext for ext in (".js", ".mjs"))
+                candidates.extend(posixpath.join(relative, "index" + ext) for ext in (".js", ".mjs"))
+            return next((candidate for candidate in candidates if candidate in modules), None)
+
+        import_pattern = re.compile(
+            r'((?:\\bfrom\\s*|\\bimport\\s*(?:\\(\\s*)?)["\\'])(\\.{1,2}/[^"\\']+)(["\\'])'
+        )
+        module_data = {}
+        for path, source in modules.items():
+            def rewrite_import(match, importer=path):
+                target = resolve_module(importer, match.group(2))
+                if not target:
+                    return match.group(0)
+                return match.group(1) + "__forge__/" + target + match.group(3)
+
+            rewritten = import_pattern.sub(rewrite_import, source)
+            encoded = base64.b64encode(rewritten.encode("utf-8")).decode("ascii")
+            module_data["__forge__/" + path] = "data:text/javascript;base64," + encoded
+
+        def sub_script(match):
+            attrs = (match.group(1) or "") + (match.group(3) or "")
+            reference = match.group(2)
+            path = local_path(reference)
+            if not path:
+                return match.group(0)
+            is_module = bool(re.search(r'\\btype\\s*=\\s*["\\']module["\\']', attrs, re.I))
+            if is_module:
+                if path not in modules:
+                    return match.group(0)
+                return '<script type="module">import "__forge__/' + path + '";</script>'
+            clean_attrs = re.sub(r'\\bsrc\\s*=\\s*["\\'][^"\\']+["\\']', "", attrs, flags=re.I)
+            return "<script" + clean_attrs + ">" + files[path] + "</script>"
+
+        html = re.sub(
+            r'<script\\b([^>]*)\\bsrc=["\\']([^"\\']+\\.m?js)(?:\\?[^"\\']*)?["\\']([^>]*)>\\s*</script>',
+            sub_script, html, flags=re.I
+        )
+
+        if module_data:
+            import_map = '<script type="importmap">' + json.dumps(
+                {"imports": module_data}, separators=(",", ":")
+            ) + "</script>"
+            head_match = re.search(r"<head\\b[^>]*>", html, flags=re.I)
+            if head_match:
+                insert_at = head_match.end()
+                html = html[:insert_at] + import_map + html[insert_at:]
+            else:
+                html = import_map + html
         return html
 
     def to_zip(self) -> bytes:
