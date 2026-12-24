@@ -141,6 +141,36 @@ def build_scrape_context(s: dict) -> str:
     return "\n".join(parts)
 
 
+
+# ─────────────────────────────────────────────
+# PROJECT FILE SAFETY
+# ─────────────────────────────────────────────
+def safe_project_path(value: str) -> str:
+    if not isinstance(value, str):
+        raise ValueError("File path must be text.")
+    path = value.strip().replace("\\", "/")
+    if not path or "\x00" in path or path.startswith("/") or re.match(r"^[A-Za-z]:", path):
+        raise ValueError("Only relative project paths are allowed.")
+    parts = path.split("/")
+    if any(part == ".." for part in parts):
+        raise ValueError("Parent-directory traversal is not allowed.")
+    parts = [part for part in parts if part not in ("", ".")]
+    path = "/".join(parts)
+    if not path or len(path) > 240:
+        raise ValueError("File path is empty or too long.")
+    return path
+
+
+def is_secret_file(path: str) -> bool:
+    name = Path(path).name.lower()
+    if name in {".env", ".env.local", ".env.production", ".env.development",
+                "id_rsa", "id_ed25519", "credentials.json"}:
+        return True
+    if name.endswith((".pem", ".p12", ".pfx", ".key")):
+        return True
+    return False
+
+
 # ─────────────────────────────────────────────
 # VIRTUAL FILESYSTEM
 # ─────────────────────────────────────────────
@@ -158,6 +188,11 @@ class VirtualFS:
         return self._proj["vfs_root"]
 
     def write(self, path: str, content: str):
+        path = safe_project_path(path)
+        if not isinstance(content, str):
+            raise ValueError("File content must be text.")
+        if len(content.encode("utf-8")) > 2_000_000:
+            raise ValueError("A single project file cannot exceed 2 MB.")
         self._proj["vfs_files"][path] = content
         disk = Path(self.root) / path
         disk.parent.mkdir(parents=True, exist_ok=True)
@@ -167,6 +202,7 @@ class VirtualFS:
         return self._proj["vfs_files"].get(path)
 
     def delete(self, path: str):
+        path = safe_project_path(path)
         self._proj["vfs_files"].pop(path, None)
         d = Path(self.root) / path
         if d.exists():
@@ -209,7 +245,8 @@ class VirtualFS:
         buf = io.BytesIO()
         with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
             for p, c in self.files.items():
-                zf.writestr(p, c)
+                if not is_secret_file(p):
+                    zf.writestr(p, c)
         return buf.getvalue()
 
     def to_single_html(self) -> str:
@@ -243,18 +280,26 @@ class GitHubClient:
         r = requests.put(f"{self.BASE}{p}", headers=self.h, json=b, timeout=30)
         r.raise_for_status(); return r.json()
 
+    def _patch(self, p, b):
+        r = requests.patch(f"{self.BASE}{p}", headers=self.h, json=b, timeout=30)
+        r.raise_for_status()
+        return r.json()
+
     def whoami(self) -> str:
         return self._get("/user")["login"]
 
     def repo_exists(self, owner, repo) -> bool:
         try:
-            self._get(f"/repos/{owner}/{repo}"); return True
-        except Exception:
-            return False
+            self._get(f"/repos/{owner}/{repo}")
+            return True
+        except requests.HTTPError as exc:
+            if exc.response is not None and exc.response.status_code == 404:
+                return False
+            raise
 
     def create_repo(self, name, private=False):
         return self._post("/user/repos", {
-            "name": name, "private": private, "auto_init": False,
+            "name": name, "private": private, "auto_init": True,
             "description": "Built with Forge AI ⚡",
         })
 
@@ -287,11 +332,8 @@ class GitHubClient:
                          branch, "Initial commit")
 
     def create_branch(self, owner, repo, branch, sha):
-        try:
-            self._post(f"/repos/{owner}/{repo}/git/refs",
-                       {"ref": f"refs/heads/{branch}", "sha": sha})
-        except Exception:
-            pass
+        self._post(f"/repos/{owner}/{repo}/git/refs",
+                   {"ref": f"refs/heads/{branch}", "sha": sha})
 
     def enable_pages(self, owner, repo, branch) -> str | None:
         try:
@@ -317,66 +359,108 @@ class GitHubClient:
 
     def push_files(self, owner, repo, files, branch="main",
                    commit_msg="⚡ Forge AI", create_pr_to=None,
-                   enable_pages=False, log_fn=None) -> dict:
-        def log(m):
-            if log_fn: log_fn(m)
+                   enable_pages=False, private=False, log_fn=None) -> dict:
+        def log(message):
+            if log_fn:
+                log_fn(message)
 
         if not self.repo_exists(owner, repo):
-            log(f"📦 Creating repo {repo}…")
-            self.create_repo(repo)
+            log(f"📦 Creating {'private' if private else 'public'} repository {repo}…")
+            self.create_repo(repo, private=private)
 
-        try:
-            db = self.default_branch(owner, repo)
-        except Exception:
-            db = "main"
-
-        sha = self.branch_sha(owner, repo, db)
-        if sha is None:
-            log("📄 Initialising repo…")
+        db = self.default_branch(owner, repo) or "main"
+        base_sha = self.branch_sha(owner, repo, db)
+        if not base_sha:
+            log("⚠️ Repository has no initial commit; creating its first file.")
             self.init_readme(owner, repo, db)
-            sha = self.branch_sha(owner, repo, db)
+            base_sha = self.branch_sha(owner, repo, db)
+        if not base_sha:
+            raise RuntimeError("GitHub repository has no usable starting commit.")
 
-        target = branch
-        if target != db:
-            log(f"🌿 Creating branch `{target}`…")
-            self.create_branch(owner, repo, target, sha)
+        target = branch.strip() or db
+        target_sha = self.branch_sha(owner, repo, target)
+        if not target_sha:
+            if target != db:
+                log(f"🌿 Creating branch {target}…")
+                self.create_branch(owner, repo, target, base_sha)
+                target_sha = base_sha
+            else:
+                target_sha = base_sha
 
+        commit_info = self._get(f"/repos/{owner}/{repo}/git/commits/{target_sha}")
+        base_tree = commit_info["tree"]["sha"]
+        tree_entries = []
         changed = skipped = 0
-        for path, content in files.items():
-            remote_sha = self.file_sha(owner, repo, path, target)
+
+        for raw_path, content in files.items():
+            path = safe_project_path(raw_path)
+            if is_secret_file(path):
+                log(f"🔒 Skipping sensitive file: {path}")
+                skipped += 1
+                continue
+            if not isinstance(content, str):
+                raise ValueError(f"File {path} does not contain text.")
+            encoded = content.encode("utf-8")
             local_sha = hashlib.sha1(
-                f"blob {len(content.encode())}\0{content}".encode()
+                f"blob {len(encoded)}\0".encode("ascii") + encoded
             ).hexdigest()
+            remote_sha = self.file_sha(owner, repo, path, target)
             if remote_sha == local_sha:
                 skipped += 1
                 continue
-            log(f"{'✏️' if remote_sha else '➕'}  {path}…")
-            try:
-                self.upsert_file(owner, repo, path, content, target,
-                                 f"{commit_msg}\n\nUpdated {path}")
-                changed += 1
-            except Exception as e:
-                log(f"⚠️  {path}: {e}")
+            blob = self._post(
+                f"/repos/{owner}/{repo}/git/blobs",
+                {"content": content, "encoding": "utf-8"},
+            )
+            tree_entries.append({
+                "path": path, "mode": "100644", "type": "blob", "sha": blob["sha"]
+            })
+            changed += 1
+            log(f"📄 Staged {path}")
+
+        if changed:
+            tree = self._post(
+                f"/repos/{owner}/{repo}/git/trees",
+                {"base_tree": base_tree, "tree": tree_entries},
+            )
+            commit = self._post(
+                f"/repos/{owner}/{repo}/git/commits",
+                {
+                    "message": commit_msg,
+                    "tree": tree["sha"],
+                    "parents": [target_sha],
+                },
+            )
+            self._patch(
+                f"/repos/{owner}/{repo}/git/refs/heads/{target}",
+                {"sha": commit["sha"], "force": False},
+            )
+            log(f"✅ Created one atomic commit with {changed} changed file(s).")
+        else:
+            log("✅ Everything is already up to date.")
 
         pages_url = pr_url = None
         if enable_pages:
-            log("🌐 Enabling Pages…")
+            log("🌐 Checking GitHub Pages…")
             pages_url = self.enable_pages(owner, repo, target)
             if pages_url:
                 log(f"✅ Pages: {pages_url}")
 
         if create_pr_to and target != create_pr_to and changed > 0:
-            log(f"📬 Opening PR → `{create_pr_to}`…")
-            pr_url = self.create_pr(owner, repo, target, create_pr_to,
-                                    f"⚡ Forge AI — {commit_msg}",
-                                    "Automated update from Forge AI.")
-            if pr_url:
-                log(f"✅ PR: {pr_url}")
+            log(f"📬 Opening pull request → {create_pr_to}…")
+            pr_url = self.create_pr(
+                owner, repo, target, create_pr_to,
+                f"⚡ Forge AI — {commit_msg}",
+                "Automated update from Forge AI.",
+            )
 
         return {
-            "branch": target, "pages_url": pages_url, "pr_url": pr_url,
+            "branch": target,
+            "pages_url": pages_url,
+            "pr_url": pr_url,
             "repo_url": f"https://github.com/{owner}/{repo}",
-            "changed": changed, "skipped": skipped,
+            "changed": changed,
+            "skipped": skipped,
         }
 
 
