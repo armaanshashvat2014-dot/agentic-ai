@@ -558,6 +558,29 @@ class AIClient:
             if "choices"  in data: return data["choices"][0]["message"]["content"]
         return str(data)
 
+    def _check_response(self, response):
+        if response.ok:
+            return
+        body = (response.text or "").strip()
+        try:
+            parsed = response.json()
+            if isinstance(parsed, dict):
+                body = json.dumps(parsed, ensure_ascii=False)[:1800]
+        except Exception:
+            body = body[:1800]
+        code = response.headers.get("sb-error-code") or response.headers.get("x-supabase-server-error")
+        details = f"HTTP {response.status_code}"
+        if code:
+            details += f" ({code})"
+        if body:
+            details += f": {body}"
+        if response.status_code == 402:
+            details += (
+                "\\nThis may be a Supabase project restriction or an upstream AI-provider "
+                "quota/credit limit. Check the response details and Supabase Function Logs."
+            )
+        raise RuntimeError("AI API request failed — " + details)
+
     def ask(self, system: str, user: str, max_tokens: int = 4096) -> str:
         r = requests.post(
             AI_ENDPOINT,
@@ -565,7 +588,7 @@ class AIClient:
             json={"messages": [{"role": "user", "content": f"{system}\n\n{user}"}]},
             timeout=180,
         )
-        r.raise_for_status()
+        self._check_response(r)
         return self._parse(r.json())
 
     def chat(self, conversation: list[dict]) -> str:
@@ -579,7 +602,7 @@ class AIClient:
             json={"messages": msgs},
             timeout=120,
         )
-        r.raise_for_status()
+        self._check_response(r)
         return self._parse(r.json())
 
 
