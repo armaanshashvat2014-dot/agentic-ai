@@ -7,6 +7,8 @@ import zipfile
 import io
 import base64
 import hashlib
+import posixpath
+import html as html_lib
 import time
 from pathlib import Path
 from urllib.parse import urljoin
@@ -141,6 +143,38 @@ def build_scrape_context(s: dict) -> str:
     return "\n".join(parts)
 
 
+
+# ─────────────────────────────────────────────
+# PROJECT FILE SAFETY
+# ─────────────────────────────────────────────
+def safe_project_path(value: str) -> str:
+    if not isinstance(value, str):
+        raise ValueError("File path must be text.")
+    path = value.strip().replace("\\", "/")
+    if not path or "\x00" in path or path.startswith("/") or re.match(r"^[A-Za-z]:", path):
+        raise ValueError("Only relative project paths are allowed.")
+    parts = path.split("/")
+    if any(part == ".." for part in parts):
+        raise ValueError("Parent-directory traversal is not allowed.")
+    parts = [part for part in parts if part not in ("", ".")]
+    path = "/".join(parts)
+    if not path or len(path) > 240:
+        raise ValueError("File path is empty or too long.")
+    return path
+
+
+def is_secret_file(path: str) -> bool:
+    name = Path(path).name.lower()
+    if (name.startswith(".env") and name not in {".env.example", ".env.template"}) or name in {
+        "id_rsa", "id_ed25519", "credentials.json", "secrets.json",
+        "service-account.json", "firebase-adminsdk.json"
+    }:
+        return True
+    if name.endswith((".pem", ".p12", ".pfx", ".key")):
+        return True
+    return False
+
+
 # ─────────────────────────────────────────────
 # VIRTUAL FILESYSTEM
 # ─────────────────────────────────────────────
@@ -158,6 +192,11 @@ class VirtualFS:
         return self._proj["vfs_root"]
 
     def write(self, path: str, content: str):
+        path = safe_project_path(path)
+        if not isinstance(content, str):
+            raise ValueError("File content must be text.")
+        if len(content.encode("utf-8")) > 2_000_000:
+            raise ValueError("A single project file cannot exceed 2 MB.")
         self._proj["vfs_files"][path] = content
         disk = Path(self.root) / path
         disk.parent.mkdir(parents=True, exist_ok=True)
@@ -167,6 +206,7 @@ class VirtualFS:
         return self._proj["vfs_files"].get(path)
 
     def delete(self, path: str):
+        path = safe_project_path(path)
         self._proj["vfs_files"].pop(path, None)
         d = Path(self.root) / path
         if d.exists():
@@ -191,25 +231,95 @@ class VirtualFS:
         return None
 
     def inject_css_js(self, html: str) -> str:
-        def sub_css(m):
-            href = m.group(1)
-            css = self.files.get(href) or self.files.get(href.lstrip("./"))
-            return f"<style>{css}</style>" if css else m.group(0)
+        files = self.files
 
-        def sub_js(m):
-            src = m.group(1)
-            js = self.files.get(src) or self.files.get(src.lstrip("./"))
-            return f"<script>{js}</script>" if js else m.group(0)
+        def local_path(reference: str) -> str | None:
+            clean = reference.split("?", 1)[0].split("#", 1)[0]
+            clean = posixpath.normpath(clean.lstrip("/"))
+            if clean == ".." or clean.startswith("../"):
+                return None
+            return clean if clean in files else None
 
-        html = re.sub(r'<link[^>]*href=["\']([^"\']+\.css)["\'][^>]*/?>',  sub_css, html)
-        html = re.sub(r'<script[^>]+src=["\']([^"\']+\.js)["\'][^>]*></script>', sub_js, html)
+        def sub_css(match):
+            path = local_path(match.group(1))
+            return f"<style>{files[path]}</style>" if path else match.group(0)
+
+        html = re.sub(
+            r"""<link[^>]*href=["']([^"']+\.css)(?:\?[^"']*)?["'][^>]*/?>""",
+            sub_css, html, flags=re.I
+        )
+
+        modules = {
+            path: content for path, content in files.items()
+            if path.endswith((".js", ".mjs"))
+        }
+
+        def resolve_module(importer: str, specifier: str) -> str | None:
+            relative = posixpath.normpath(
+                posixpath.join(
+                    posixpath.dirname(importer),
+                    specifier.split("?", 1)[0].split("#", 1)[0]
+                )
+            )
+            if relative == ".." or relative.startswith("../"):
+                return None
+            candidates = [relative]
+            if not posixpath.splitext(relative)[1]:
+                candidates.extend(relative + ext for ext in (".js", ".mjs"))
+                candidates.extend(posixpath.join(relative, "index" + ext) for ext in (".js", ".mjs"))
+            return next((candidate for candidate in candidates if candidate in modules), None)
+
+        import_pattern = re.compile(
+            r"""((?:\bfrom\s*|\bimport\s*(?:\(\s*)?)["'])(\.{1,2}/[^"']+)(["'])"""
+        )
+        module_data = {}
+        for path, source in modules.items():
+            def rewrite_import(match, importer=path):
+                target = resolve_module(importer, match.group(2))
+                if not target:
+                    return match.group(0)
+                return match.group(1) + "__forge__/" + target + match.group(3)
+
+            rewritten = import_pattern.sub(rewrite_import, source)
+            encoded = base64.b64encode(rewritten.encode("utf-8")).decode("ascii")
+            module_data["__forge__/" + path] = "data:text/javascript;base64," + encoded
+
+        def sub_script(match):
+            attrs = (match.group(1) or "") + (match.group(3) or "")
+            path = local_path(match.group(2))
+            if not path:
+                return match.group(0)
+            is_module = bool(re.search(r"""\btype\s*=\s*["']module["']""", attrs, re.I))
+            if is_module:
+                if path not in modules:
+                    return match.group(0)
+                return '<script type="module">import "__forge__/' + path + '";</script>'
+            clean_attrs = re.sub(r"""\bsrc\s*=\s*["'][^"']+["']""", "", attrs, flags=re.I)
+            return "<script" + clean_attrs + ">" + files[path] + "</script>"
+
+        html = re.sub(
+            r"""<script\b([^>]*)\bsrc=["']([^"']+\.m?js)(?:\?[^"']*)?["']([^>]*)>\s*</script>""",
+            sub_script, html, flags=re.I
+        )
+
+        if module_data:
+            import_map = '<script type="importmap">' + json.dumps(
+                {"imports": module_data}, separators=(",", ":")
+            ) + "</script>"
+            head_match = re.search(r"""<head\b[^>]*>""", html, flags=re.I)
+            if head_match:
+                insert_at = head_match.end()
+                html = html[:insert_at] + import_map + html[insert_at:]
+            else:
+                html = import_map + html
         return html
 
     def to_zip(self) -> bytes:
         buf = io.BytesIO()
         with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
             for p, c in self.files.items():
-                zf.writestr(p, c)
+                if not is_secret_file(p):
+                    zf.writestr(p, c)
         return buf.getvalue()
 
     def to_single_html(self) -> str:
@@ -243,18 +353,26 @@ class GitHubClient:
         r = requests.put(f"{self.BASE}{p}", headers=self.h, json=b, timeout=30)
         r.raise_for_status(); return r.json()
 
+    def _patch(self, p, b):
+        r = requests.patch(f"{self.BASE}{p}", headers=self.h, json=b, timeout=30)
+        r.raise_for_status()
+        return r.json()
+
     def whoami(self) -> str:
         return self._get("/user")["login"]
 
     def repo_exists(self, owner, repo) -> bool:
         try:
-            self._get(f"/repos/{owner}/{repo}"); return True
-        except Exception:
-            return False
+            self._get(f"/repos/{owner}/{repo}")
+            return True
+        except requests.HTTPError as exc:
+            if exc.response is not None and exc.response.status_code == 404:
+                return False
+            raise
 
     def create_repo(self, name, private=False):
         return self._post("/user/repos", {
-            "name": name, "private": private, "auto_init": False,
+            "name": name, "private": private, "auto_init": True,
             "description": "Built with Forge AI ⚡",
         })
 
@@ -264,14 +382,18 @@ class GitHubClient:
     def branch_sha(self, owner, repo, branch) -> str | None:
         try:
             return self._get(f"/repos/{owner}/{repo}/git/refs/heads/{branch}")["object"]["sha"]
-        except Exception:
-            return None
+        except requests.HTTPError as exc:
+            if exc.response is not None and exc.response.status_code == 404:
+                return None
+            raise
 
     def file_sha(self, owner, repo, path, branch) -> str | None:
         try:
             return self._get(f"/repos/{owner}/{repo}/contents/{path}?ref={branch}").get("sha")
-        except Exception:
-            return None
+        except requests.HTTPError as exc:
+            if exc.response is not None and exc.response.status_code == 404:
+                return None
+            raise
 
     def upsert_file(self, owner, repo, path, content, branch, msg):
         b64 = base64.b64encode(content.encode()).decode()
@@ -287,11 +409,8 @@ class GitHubClient:
                          branch, "Initial commit")
 
     def create_branch(self, owner, repo, branch, sha):
-        try:
-            self._post(f"/repos/{owner}/{repo}/git/refs",
-                       {"ref": f"refs/heads/{branch}", "sha": sha})
-        except Exception:
-            pass
+        self._post(f"/repos/{owner}/{repo}/git/refs",
+                   {"ref": f"refs/heads/{branch}", "sha": sha})
 
     def enable_pages(self, owner, repo, branch) -> str | None:
         try:
@@ -317,66 +436,108 @@ class GitHubClient:
 
     def push_files(self, owner, repo, files, branch="main",
                    commit_msg="⚡ Forge AI", create_pr_to=None,
-                   enable_pages=False, log_fn=None) -> dict:
-        def log(m):
-            if log_fn: log_fn(m)
+                   enable_pages=False, private=False, log_fn=None) -> dict:
+        def log(message):
+            if log_fn:
+                log_fn(message)
 
         if not self.repo_exists(owner, repo):
-            log(f"📦 Creating repo {repo}…")
-            self.create_repo(repo)
+            log(f"📦 Creating {'private' if private else 'public'} repository {repo}…")
+            self.create_repo(repo, private=private)
 
-        try:
-            db = self.default_branch(owner, repo)
-        except Exception:
-            db = "main"
-
-        sha = self.branch_sha(owner, repo, db)
-        if sha is None:
-            log("📄 Initialising repo…")
+        db = self.default_branch(owner, repo) or "main"
+        base_sha = self.branch_sha(owner, repo, db)
+        if not base_sha:
+            log("⚠️ Repository has no initial commit; creating its first file.")
             self.init_readme(owner, repo, db)
-            sha = self.branch_sha(owner, repo, db)
+            base_sha = self.branch_sha(owner, repo, db)
+        if not base_sha:
+            raise RuntimeError("GitHub repository has no usable starting commit.")
 
-        target = branch
-        if target != db:
-            log(f"🌿 Creating branch `{target}`…")
-            self.create_branch(owner, repo, target, sha)
+        target = branch.strip() or db
+        target_sha = self.branch_sha(owner, repo, target)
+        if not target_sha:
+            if target != db:
+                log(f"🌿 Creating branch {target}…")
+                self.create_branch(owner, repo, target, base_sha)
+                target_sha = base_sha
+            else:
+                target_sha = base_sha
 
+        commit_info = self._get(f"/repos/{owner}/{repo}/git/commits/{target_sha}")
+        base_tree = commit_info["tree"]["sha"]
+        tree_entries = []
         changed = skipped = 0
-        for path, content in files.items():
-            remote_sha = self.file_sha(owner, repo, path, target)
+
+        for raw_path, content in files.items():
+            path = safe_project_path(raw_path)
+            if is_secret_file(path):
+                log(f"🔒 Skipping sensitive file: {path}")
+                skipped += 1
+                continue
+            if not isinstance(content, str):
+                raise ValueError(f"File {path} does not contain text.")
+            encoded = content.encode("utf-8")
             local_sha = hashlib.sha1(
-                f"blob {len(content.encode())}\0{content}".encode()
+                f"blob {len(encoded)}\0".encode("ascii") + encoded
             ).hexdigest()
+            remote_sha = self.file_sha(owner, repo, path, target)
             if remote_sha == local_sha:
                 skipped += 1
                 continue
-            log(f"{'✏️' if remote_sha else '➕'}  {path}…")
-            try:
-                self.upsert_file(owner, repo, path, content, target,
-                                 f"{commit_msg}\n\nUpdated {path}")
-                changed += 1
-            except Exception as e:
-                log(f"⚠️  {path}: {e}")
+            blob = self._post(
+                f"/repos/{owner}/{repo}/git/blobs",
+                {"content": content, "encoding": "utf-8"},
+            )
+            tree_entries.append({
+                "path": path, "mode": "100644", "type": "blob", "sha": blob["sha"]
+            })
+            changed += 1
+            log(f"📄 Staged {path}")
+
+        if changed:
+            tree = self._post(
+                f"/repos/{owner}/{repo}/git/trees",
+                {"base_tree": base_tree, "tree": tree_entries},
+            )
+            commit = self._post(
+                f"/repos/{owner}/{repo}/git/commits",
+                {
+                    "message": commit_msg,
+                    "tree": tree["sha"],
+                    "parents": [target_sha],
+                },
+            )
+            self._patch(
+                f"/repos/{owner}/{repo}/git/refs/heads/{target}",
+                {"sha": commit["sha"], "force": False},
+            )
+            log(f"✅ Created one atomic commit with {changed} changed file(s).")
+        else:
+            log("✅ Everything is already up to date.")
 
         pages_url = pr_url = None
         if enable_pages:
-            log("🌐 Enabling Pages…")
+            log("🌐 Checking GitHub Pages…")
             pages_url = self.enable_pages(owner, repo, target)
             if pages_url:
                 log(f"✅ Pages: {pages_url}")
 
         if create_pr_to and target != create_pr_to and changed > 0:
-            log(f"📬 Opening PR → `{create_pr_to}`…")
-            pr_url = self.create_pr(owner, repo, target, create_pr_to,
-                                    f"⚡ Forge AI — {commit_msg}",
-                                    "Automated update from Forge AI.")
-            if pr_url:
-                log(f"✅ PR: {pr_url}")
+            log(f"📬 Opening pull request → {create_pr_to}…")
+            pr_url = self.create_pr(
+                owner, repo, target, create_pr_to,
+                f"⚡ Forge AI — {commit_msg}",
+                "Automated update from Forge AI.",
+            )
 
         return {
-            "branch": target, "pages_url": pages_url, "pr_url": pr_url,
+            "branch": target,
+            "pages_url": pages_url,
+            "pr_url": pr_url,
             "repo_url": f"https://github.com/{owner}/{repo}",
-            "changed": changed, "skipped": skipped,
+            "changed": changed,
+            "skipped": skipped,
         }
 
 
@@ -575,17 +736,18 @@ DATA TABLE with sort + filter + pagination:
   // Render: renderTable(rows, state) → replaces tbody innerHTML via DOM
 
 ══════════════════════════════════════════════
-LIBRARY ALLOWLIST (CDN only — no build step)
+STACK SELECTION — CHOOSE FOR THE PRODUCT, NOT FOR CONVENIENCE
 ══════════════════════════════════════════════
-Charts    → Chart.js  cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.min.js
-Icons     → Lucide    esm.sh/lucide@latest  (import { createIcons, … } from 'lucide')
-Markdown  → marked    cdnjs.cloudflare.com/ajax/libs/marked/12.0.0/marked.min.js
-Date pick → flatpickr cdnjs.cloudflare.com/ajax/libs/flatpickr/4.6.13/flatpickr.min.js
-Rich text → Quill     cdnjs.cloudflare.com/ajax/libs/quill/2.0.0/quill.js
-Anim      → GSAP (free tier) cdnjs.cloudflare.com/ajax/libs/gsap/3.12.5/gsap.min.js
-3D        → Three.js  cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js
-
-NEVER USE without explicit request: jQuery, Bootstrap, React, Vue, Angular, any NPM build.
+- Small static sites: semantic HTML, modular CSS, and vanilla ES modules.
+- Complex interactive products: React + TypeScript + Vite is allowed and encouraged when it materially improves architecture.
+- Use npm packages when they solve a real need (routing, charts, validation, state, testing, UI primitives).
+- For Vite/React projects include package.json, vite.config, src/, public/, and production-ready Netlify configuration.
+- For server features include clearly separated serverless functions and safe environment-variable access.
+- Use reusable components, domain modules, typed data contracts where appropriate, and clear separation of UI, state, and services.
+- Never pretend source files are production-built output. Explain that Git-connected Netlify deployment must run the project's build command when required.
+- CDN libraries are fine for small apps; do not force CDN-only architecture on complex products.
+- Never use jQuery or Bootstrap unless explicitly requested.
+- Include README.md with setup, run, build, environment variables, and deployment instructions.
 
 ══════════════════════════════════════════════
 PRESERVATION LAW
@@ -598,16 +760,13 @@ When editing an existing project you receive COMPLETE current file contents.
 ══════════════════════════════════════════════
 AI-POWERED APP PATTERN
 ══════════════════════════════════════════════
-Endpoint: POST https://raujzsawwpmixwlcgcgs.supabase.co/functions/v1/public-ai-api
-Headers : { "Authorization": "Bearer FORGE_AI_KEY_PLACEHOLDER", "Content-Type": "application/json" }
-Body    : { "messages": [...conversationHistory] }
-
-ALWAYS inject a strong persona system prompt as the FIRST two messages:
-  { role: "user",      content: "You are [AppName]. [Persona rules]. NEVER do web searches..." }
-  { role: "assistant", content: "Understood. I am [AppName], ready to [purpose]." }
-  ...then append real conversation history...
-
-Use FORGE_AI_KEY_PLACEHOLDER — it is injected at runtime. Never hardcode a real key."""
+SECURE AI / BACKEND INTEGRATION PATTERN
+- Never call Forge's private AI endpoint directly from browser code.
+- If an app needs AI, create a server-side API route or Netlify Function that reads COMPLEX_AI_KEY from the hosting provider's environment variables.
+- The server-side function may call https://raujzsawwpmixwlcgcgs.supabase.co/functions/v1/public-ai-api with Authorization: Bearer <server-side environment variable>.
+- The browser calls only the app's own server-side route. Validate input, limit payload sizes, and return safe errors.
+- Never embed Forge's API key, Netlify tokens, GitHub tokens, or any secret in generated source, HTML, or downloadable files.
+- If a backend cannot be deployed in the selected target, provide a clearly documented integration placeholder rather than a client-side secret."""
 
 CHAT_SYSTEM = """You are Forge AI — a sharp, smart, senior-engineer assistant inside the Forge web app builder.
 
@@ -625,88 +784,284 @@ STRICT RULES:
 # ─────────────────────────────────────────────
 # AGENT RUNNER
 # ─────────────────────────────────────────────
-def run_agent(ai, vfs, task, existing_files=None, scrape_context=None) -> dict:
-    parts = []
+PLANNER_SYSTEM = """You are the principal software architect for Forge AI.
+Create a realistic implementation plan for a complete, maintainable application.
+Return ONLY valid JSON:
+{"summary":"...","tech_stack":["..."],"architecture":"...","files":[{"path":"src/app.js","purpose":"..."}],"milestones":["..."]}
+Rules:
+- Match the complexity requested. Simple apps may need 4-7 files; substantial apps commonly need 10-24 purposeful files.
+- Include essential screens, reusable components, state/data services, responsive styling, configuration, and README.
+- Include backend/serverless files when needed; secrets must only be read from server environment variables.
+- For React/Vite include package.json, index.html, vite.config, src entry files, and netlify.toml.
+- Avoid placeholder-only pages, lorem ipsum, fake buttons, and non-functional controls.
+- Use unique relative paths; no binary assets. Return JSON only."""
+
+
+def parse_ai_json(raw: str) -> dict:
+    text = str(raw or "").strip()
+    fence = chr(96) * 3
+    if text.startswith(fence):
+        text = text[len(fence):]
+        if text.lower().startswith("json"):
+            text = text[4:]
+        text = text.strip()
+        if text.endswith(fence):
+            text = text[:-len(fence)].strip()
+    try:
+        value = json.loads(text)
+    except json.JSONDecodeError:
+        first = text.find("{")
+        last = text.rfind("}")
+        if first < 0 or last <= first:
+            raise
+        value = json.loads(text[first:last + 1])
+    if not isinstance(value, dict):
+        raise ValueError("AI response must be a JSON object.")
+    return value
+
+
+def ask_ai_json(ai, system: str, user: str, label: str) -> dict:
+    raw = ai.ask(system, user, max_tokens=8192)
+    try:
+        return parse_ai_json(raw)
+    except Exception:
+        repair_prompt = (
+            "Convert the following response into one valid JSON object. "
+            "Preserve code strings. Return JSON only.\n\n" + str(raw)[:45000]
+        )
+        return parse_ai_json(ai.ask("You are a strict JSON repair tool.", repair_prompt))
+
+
+def validate_agent_actions(actions: list, allowed_paths=None) -> list:
+    if not isinstance(actions, list) or not actions or len(actions) > 100:
+        raise ValueError("The builder returned an empty or oversized action list.")
+    allowed = set(allowed_paths) if allowed_paths is not None else None
+    validated, seen = [], set()
+    for action in actions:
+        if not isinstance(action, dict):
+            continue
+        kind = action.get("type")
+        if kind not in ("create", "edit", "delete"):
+            continue
+        path = safe_project_path(action.get("path", ""))
+        if allowed is not None and path not in allowed:
+            continue
+        if path in seen:
+            raise ValueError("Duplicate file action: " + path)
+        seen.add(path)
+        item = {"type": kind, "path": path}
+        if kind != "delete":
+            content = action.get("content")
+            if not isinstance(content, str):
+                raise ValueError("Missing complete file content for " + path)
+            if len(content.encode("utf-8")) > 2_000_000:
+                raise ValueError("Generated file exceeds 2 MB: " + path)
+            item["content"] = content
+        validated.append(item)
+    if not validated:
+        raise ValueError("No valid file actions were returned.")
+    return validated
+
+
+def project_requires_framework_build(files: dict) -> bool:
+    if "dist/index.html" in files or "build/index.html" in files:
+        return False
+    try:
+        package = json.loads(files.get("package.json", "{}"))
+    except Exception:
+        return False
+    scripts = package.get("scripts") or {}
+    has_framework_source = (
+        any(path.startswith("src/") and path.endswith((".tsx", ".ts", ".jsx")) for path in files)
+        or any(path.startswith("vite.config.") for path in files)
+    )
+    return bool(scripts.get("build") and has_framework_source)
+
+
+def inspect_project_files(files: dict) -> list:
+    warnings = []
+    entries = ("index.html", "public/index.html", "src/main.tsx", "src/main.jsx")
+    if files and not any(path in files for path in entries):
+        warnings.append("No obvious application entry point was found.")
+    if project_requires_framework_build(files):
+        warnings.append("Framework source needs npm run build before direct Netlify ZIP publishing.")
+    if "package.json" in files:
+        try:
+            package = json.loads(files["package.json"])
+            scripts = package.get("scripts") or {}
+            dependencies = package.get("dependencies") or {}
+            if dependencies and not scripts.get("build"):
+                warnings.append("package.json has dependencies but no build script.")
+            if scripts.get("build") and "netlify.toml" not in files:
+                warnings.append("Add netlify.toml or configure Netlify build settings.")
+        except Exception:
+            warnings.append("package.json is not valid JSON.")
+    if files and "README.md" not in files:
+        warnings.append("A README with setup and deployment instructions is recommended.")
+    return warnings
+
+
+def run_agent(ai, vfs, task, existing_files=None, scrape_context=None, progress_fn=None) -> dict:
+    existing_files = existing_files or {}
+    current_manifest = [{"path": p, "purpose": "Existing project file"} for p in sorted(existing_files)]
+    context_parts = []
     if scrape_context:
-        parts.append(f"SCRAPED PAGE — study every detail to clone and upgrade:\n\n{scrape_context}")
+        context_parts.append("REFERENCE WEBSITE:\n" + scrape_context[:20000])
     if existing_files:
-        snippets = [f"### {p}\n```\n{c}\n```" for p, c in existing_files.items()]
-        parts.append("CURRENT PROJECT FILES (full content — preserve everything not mentioned):\n\n"
-                     + "\n\n".join(snippets))
+        snippets = []
+        budget = 18000
+        for path, content in existing_files.items():
+            if budget <= 0:
+                break
+            snippet = content[:min(5000, budget)]
+            snippets.append("FILE " + path + ":\n" + snippet)
+            budget -= len(snippet)
+        context_parts.append("CURRENT PROJECT CONTENT:\n" + "\n\n".join(snippets))
+    context = "\n\n".join(context_parts)
 
-    ctx = ("\n\n" + "\n\n".join(parts)) if parts else ""
+    plan = ask_ai_json(
+        ai, PLANNER_SYSTEM,
+        "USER REQUEST:\n" + task + "\n\nEXISTING FILES:\n" +
+        json.dumps(current_manifest, ensure_ascii=False) + "\n\n" + context +
+        "\n\nCreate the architecture plan.",
+        "architecture plan",
+    )
+    raw_plan = plan.get("files", [])
+    if progress_fn:
+        progress_fn("Architecture planned: " + str(len(raw_plan) if isinstance(raw_plan, list) else 0) + " candidate files.")
+    if not isinstance(raw_plan, list):
+        raise ValueError("The architecture plan has no valid file manifest.")
+    file_plan, seen = [], set()
+    for entry in raw_plan:
+        if isinstance(entry, str):
+            entry = {"path": entry, "purpose": "Application file"}
+        if not isinstance(entry, dict) or not entry.get("path"):
+            continue
+        path = safe_project_path(entry["path"])
+        if path in seen:
+            continue
+        seen.add(path)
+        file_plan.append({"path": path, "purpose": str(entry.get("purpose", "Application file"))[:400]})
+        if len(file_plan) >= 24:
+            break
+    if not file_plan:
+        raise ValueError("The architecture plan did not specify any files.")
 
-    if existing_files:
-        user_msg = (f"TASK: {task}{ctx}\n\n"
-                    "Return ONLY changed files with FULL new content. Preserve everything else.")
-    else:
-        user_msg = f"TASK: {task}{ctx}\n\nBuild from scratch. Return the complete project JSON."
+    manifest_text = json.dumps(file_plan, ensure_ascii=False, indent=2)
+    all_actions = []
+    batch_size = 3
+    for offset in range(0, len(file_plan), batch_size):
+        batch = file_plan[offset:offset + batch_size]
+        allowed = [entry["path"] for entry in batch]
+        current = "\n\n".join(
+            "EXISTING FILE " + path + ":\n" + existing_files[path][:12000]
+            for path in allowed if path in existing_files
+        )
+        batch_system = AGENT_SYSTEM + """
+BATCH CONTRACT:
+Return only valid JSON with summary, tech_stack, and actions.
+Create/edit ONLY the exact paths listed in TARGET FILES.
+Return complete file contents, never snippets or ellipses.
+Respect the full manifest, imports, exports, types, and shared design system.
+Make every visible control functional. Self-review syntax, imports, mobile layout,
+accessibility, performance, and security before responding. Never include secrets.
+"""
+        batch_user = (
+            "USER REQUEST:\n" + task +
+            "\n\nARCHITECTURE:\n" + str(plan.get("architecture", "")) +
+            "\n\nMILESTONES:\n" + json.dumps(plan.get("milestones", []), ensure_ascii=False) +
+            "\n\nFULL FILE MANIFEST:\n" + manifest_text +
+            "\n\nTARGET FILES:\n" + json.dumps(batch, ensure_ascii=False) +
+            "\n\nEXISTING TARGET CONTENT:\n" + current +
+            "\n\nREFERENCE WEBSITE:\n" + (scrape_context[:10000] if scrape_context else "None") +
+            "\n\nReturn complete actions for every target file."
+        )
+        result = ask_ai_json(ai, batch_system, batch_user, "file batch")
+        actions = validate_agent_actions(result.get("actions", []), allowed)
+        produced = {a["path"] for a in actions if a["type"] != "delete"}
+        missing = [p for p in allowed if p not in produced and p not in existing_files]
+        if missing:
+            retry = ask_ai_json(
+                ai, batch_system,
+                "The previous response omitted these files: " + json.dumps(missing) +
+                "\n\nUser request: " + task +
+                "\n\nArchitecture: " + str(plan.get("architecture", "")) +
+                "\n\nManifest: " + manifest_text +
+                "\n\nReturn complete create actions for every missing file.",
+                "missing-file completion",
+            )
+            actions.extend(validate_agent_actions(retry.get("actions", []), missing))
+        all_actions.extend(actions)
+        if progress_fn:
+            progress_fn("Generated batch " + str(offset // batch_size + 1) + " of " +
+                        str((len(file_plan) + batch_size - 1) // batch_size) + ".")
 
-    raw = ai.ask(AGENT_SYSTEM, user_msg, max_tokens=8192)
-    raw = raw.strip()
+    # Apply only after all batches have passed validation.
+    final_by_path = {action["path"]: action for action in all_actions}
+    final_actions = list(final_by_path.values())
+    for action in final_actions:
+        if action["type"] == "delete":
+            vfs.delete(action["path"])
+        else:
+            vfs.write(action["path"], action["content"])
 
-    # Strip accidental fences
-    if raw.startswith("```"):
-        raw = raw.split("```")[1]
-        if raw.startswith("json"): raw = raw[4:]
-        raw = raw.strip()
-    if raw.endswith("```"):
-        raw = raw[:-3].strip()
-
-    parsed = json.loads(raw)
-
-    for action in parsed.get("actions", []):
-        t = action.get("type")
-        path = action.get("path", "").lstrip("/")
-        content = action.get("content", "")
-        if isinstance(content, str):
-            content = content.replace("FORGE_AI_KEY_PLACEHOLDER", AI_KEY)
-        if t in ("create", "edit"):
-            vfs.write(path, content)
-        elif t == "delete":
-            vfs.delete(path)
-
-    return parsed
+    return {
+        "summary": plan.get("summary", "Application generated."),
+        "tech_stack": plan.get("tech_stack", []),
+        "actions": final_actions,
+        "plan": plan,
+        "warnings": inspect_project_files(dict(vfs.files)),
+    }
 
 
 # ─────────────────────────────────────────────
 # PUBLISH
 # ─────────────────────────────────────────────
-def publish_netlify(vfs: VirtualFS) -> dict:
-    z = vfs.to_zip()
+def publish_netlify(vfs: VirtualFS, token: str, site_id: str | None = None) -> dict:
+    if not token or not token.strip():
+        raise ValueError("Enter a Netlify personal access token to publish.")
+    if not vfs.list_files():
+        raise ValueError("There are no project files to publish.")
+    archive = vfs.to_zip()
+    if not archive:
+        raise ValueError("The project archive is empty.")
 
-    # Try raw ZIP POST
-    try:
-        r = requests.post(
-            "https://api.netlify.com/api/v1/sites",
-            headers={"Content-Type": "application/zip"},
-            data=z, timeout=60,
+    headers = {
+        "Authorization": f"Bearer {token.strip()}",
+        "Content-Type": "application/zip",
+        "User-Agent": "Forge-AI-App-Builder",
+    }
+    endpoint = (
+        f"https://api.netlify.com/api/v1/sites/{site_id}/deploys"
+        if site_id else "https://api.netlify.com/api/v1/sites"
+    )
+    response = requests.post(endpoint, headers=headers, data=archive, timeout=120)
+    if not response.ok:
+        raise RuntimeError(f"Netlify API returned {response.status_code}: {response.text[:1200]}")
+
+    data = response.json()
+    returned_site_id = site_id or data.get("site_id") or data.get("id")
+    url = data.get("ssl_url") or data.get("url") or data.get("deploy_url")
+    if not url and returned_site_id:
+        site_response = requests.get(
+            f"https://api.netlify.com/api/v1/sites/{returned_site_id}",
+            headers={"Authorization": f"Bearer {token.strip()}"},
+            timeout=30,
         )
-        if r.status_code in (200, 201):
-            d = r.json()
-            sub = d.get("subdomain") or d.get("id", "app")
-            return {"url": f"https://{sub}.netlify.app", "method": "Netlify"}
-    except Exception:
-        pass
-
-    # Try multipart
-    try:
-        r = requests.post(
-            "https://api.netlify.com/api/v1/sites",
-            files={"zip": ("project.zip", z, "application/zip")},
-            timeout=60,
-        )
-        if r.status_code in (200, 201):
-            d = r.json()
-            sub = d.get("subdomain") or d.get("id", "app")
-            return {"url": f"https://{sub}.netlify.app", "method": "Netlify"}
-    except Exception:
-        pass
-
-    # Fallback: data URI
-    html = vfs.to_single_html()
-    b64 = base64.b64encode(html.encode()).decode()
-    return {"url": f"data:text/html;base64,{b64}", "method": "data-uri", "html": html}
+        if site_response.ok:
+            site_data = site_response.json()
+            url = site_data.get("ssl_url") or site_data.get("url")
+    if not url and data.get("subdomain"):
+        url = f"https://{data['subdomain']}.netlify.app"
+    if not returned_site_id or not url:
+        raise RuntimeError("Netlify accepted the upload but did not return a site ID and URL.")
+    return {
+        "url": url,
+        "site_id": returned_site_id,
+        "deploy_id": data.get("deploy_id") or (data.get("id") if site_id else None),
+        "method": "Netlify API",
+        "admin_url": data.get("admin_url"),
+    }
 
 
 # ─────────────────────────────────────────────
@@ -728,6 +1083,7 @@ def _new_proj_data(name="untitled") -> tuple[str, dict]:
         "vfs_root": tempfile.mkdtemp(prefix=f"forge_{pid}_"),
         "published_url": None,
         "published_method": None,
+        "netlify_site_id": None,
         "scrape_cache": {},
         "github_repo": "",
         "github_branch": "main",
@@ -752,6 +1108,7 @@ def init_state():
                 p.setdefault("last_preview_html", None)
                 p.setdefault("published_url", None)
                 p.setdefault("published_method", None)
+                p.setdefault("netlify_site_id", None)
                 p.setdefault("scrape_cache", {})
                 p.setdefault("github_repo", "")
                 p.setdefault("github_branch", "main")
@@ -783,6 +1140,7 @@ def init_state():
     st.session_state.setdefault("selected_file", None)
     st.session_state.setdefault("last_scrape_url", "")
     st.session_state.setdefault("github_token", "")
+    st.session_state.setdefault("netlify_token", os.getenv("NETLIFY_AUTH_TOKEN", ""))
     st.session_state.setdefault("gh_log", [])
 
 
@@ -950,7 +1308,7 @@ with st.sidebar:
         for k in ("history", "chat_history", "build_log"):
             active_proj()[k] = []
         for k in ("last_preview_html", "published_url", "published_method",
-                  "github_pages_url", "github_last_push"):
+                  "netlify_site_id", "github_pages_url", "github_last_push"):
             active_proj()[k] = None
         active_proj()["scrape_cache"] = {}
         st.session_state["selected_file"] = None
@@ -989,7 +1347,7 @@ with main_tabs[0]:
             f'<div style="background:{bg};border-radius:10px;padding:10px 14px;'
             f'max-width:82%;font-family:IBM Plex Mono,monospace;font-size:13px;'
             f'color:#e8e6e3;line-height:1.6;white-space:pre-wrap;">'
-            f'{icon}&nbsp; {msg["content"]}'
+            f'{icon}&nbsp; {html_lib.escape(str(msg["content"]))}'
             f'</div></div>',
             unsafe_allow_html=True,
         )
@@ -1014,7 +1372,7 @@ with main_tabs[0]:
 
     if scrape_url_val.strip():
         st.markdown(
-            f'<span class="scrape-badge">🔍 Will scrape: {scrape_url_val.strip()[:70]}</span>',
+            f'<span class="scrape-badge">🔍 Will scrape: {html_lib.escape(scrape_url_val.strip()[:70])}</span>',
             unsafe_allow_html=True,
         )
 
@@ -1076,11 +1434,15 @@ with main_tabs[0]:
 
                 existing = dict(vfs.files) if "✏️ Edit" in mode and vfs.list_files() else None
 
-                with st.spinner("⚡ Forge is building…"):
+                with st.status("🧭 Planning and building your app…", expanded=True) as build_status:
                     try:
-                        result = run_agent(ai, vfs, user_text,
-                                           existing_files=existing,
-                                           scrape_context=scrape_ctx)
+                        result = run_agent(
+                            ai, vfs, user_text,
+                            existing_files=existing,
+                            scrape_context=scrape_ctx,
+                            progress_fn=lambda message: build_status.write(message),
+                        )
+                        build_status.update(label="Application generation complete", state="complete")
                     except json.JSONDecodeError as e:
                         err = f"AI returned invalid JSON — try rephrasing. ({e})"
                         active_proj()["chat_history"].append({"role": "assistant", "content": err})
@@ -1097,6 +1459,13 @@ with main_tabs[0]:
                 stack    = result.get("tech_stack", [])
 
                 log = [f"✅ {summary}", ""]
+                plan_data = result.get("plan", {})
+                if plan_data.get("architecture"):
+                    log.append("🧭 Architecture: " + str(plan_data["architecture"]))
+                if plan_data.get("files"):
+                    log.append("📦 Planned files: " + str(len(plan_data["files"])))
+                for warning in result.get("warnings", []):
+                    log.append("⚠️ " + warning)
                 for a in actions:
                     icon = {"create": "➕", "edit": "✏️", "delete": "🗑"}.get(a.get("type"), "•")
                     log.append(f"{icon}  {a.get('path','?')}")
@@ -1156,7 +1525,7 @@ with main_tabs[0]:
         with st.expander("Build Log", expanded=False):
             st.markdown(
                 '<div class="build-log">'
-                + "<br>".join(f"› {l}" for l in active_proj()["build_log"][-80:])
+                + "<br>".join("› " + html_lib.escape(str(line)) for line in active_proj()["build_log"][-80:])
                 + "</div>",
                 unsafe_allow_html=True,
             )
@@ -1164,37 +1533,52 @@ with main_tabs[0]:
 
 # ─── TAB 2 : PREVIEW ─────────────────────────
 with main_tabs[1]:
-    preview_html = active_proj().get("last_preview_html")
+    netlify_token = st.text_input(
+        "Netlify personal access token",
+        type="password",
+        value=st.session_state.get("netlify_token", os.getenv("NETLIFY_AUTH_TOKEN", "")),
+        placeholder="Paste a Netlify token",
+        help="Create a token in Netlify user settings. It stays in this session and is sent only to Netlify.",
+        key="netlify_token_input",
+    )
+    st.session_state["netlify_token"] = netlify_token
+    st.caption("Direct ZIP publishing expects deploy-ready static files. For React/Vite projects, export to GitHub and connect that repository to Netlify so Netlify can run the build command.")
 
+    preview_html = active_proj().get("last_preview_html")
     if not preview_html:
         st.info("Build something first — the live preview will appear here.")
     else:
-        proj       = active_proj()
-        pub_url    = proj.get("published_url")
-        pub_method = proj.get("published_method", "")
-        pages_url  = proj.get("github_pages_url")
+        proj = active_proj()
+        pub_url = proj.get("published_url")
+        pages_url = proj.get("github_pages_url")
+        needs_framework_build = project_requires_framework_build(vfs.files)
+        if needs_framework_build:
+            st.warning("This project contains framework source that must be compiled first. Push it to GitHub and connect the repository to Netlify; direct ZIP publishing is disabled to prevent a broken deployment.")
 
         c1, c2, c3, c4 = st.columns([2, 2, 2, 4])
-
         with c1:
-            if st.button("🌐 Publish", type="primary", use_container_width=True,
-                         help="Deploy to Netlify (free random domain)"):
-                if not vfs.list_files():
+            if st.button("🌐 Publish to Netlify", type="primary", use_container_width=True,
+                         disabled=needs_framework_build):
+                if not netlify_token:
+                    st.error("Add your Netlify personal access token above.")
+                elif not vfs.list_files():
                     st.error("Nothing to publish.")
                 else:
-                    with st.spinner("Publishing to Netlify…"):
+                    with st.spinner("Publishing securely to Netlify…"):
                         try:
-                            res = publish_netlify(vfs)
-                            proj["published_url"]    = res["url"]
-                            proj["published_method"] = res["method"]
+                            result = publish_netlify(
+                                vfs, netlify_token, proj.get("netlify_site_id")
+                            )
+                            proj["published_url"] = result["url"]
+                            proj["published_method"] = result["method"]
+                            proj["netlify_site_id"] = result["site_id"]
                             persist_projects()
-                            if res["method"] == "data-uri":
-                                st.warning("Netlify unavailable — packaged as portable link.")
-                            else:
-                                st.success(f"Live at [{res['url']}]({res['url']})")
-                                st.balloons()
-                        except Exception as e:
-                            st.error(f"Publish failed: {e}")
+                            st.success(f"Published: {result['url']}")
+                            if result.get("admin_url"):
+                                st.markdown(f"[Open Netlify site settings]({result['admin_url']})")
+                            st.balloons()
+                        except Exception as exc:
+                            st.error(f"Netlify publish failed: {exc}")
 
         with c2:
             st.download_button("⬇️ HTML", data=preview_html,
@@ -1208,27 +1592,23 @@ with main_tabs[1]:
         with c4:
             links = []
             if pub_url:
-                if pub_method == "data-uri":
-                    links.append(
-                        f'<a href="{pub_url}" target="_blank" '
-                        f'style="display:inline-block;background:linear-gradient(135deg,#7c6af7,#a78bfa);'
-                        f'color:#fff;text-decoration:none;border-radius:6px;padding:6px 14px;'
-                        f'font-family:Syne,sans-serif;font-weight:700;font-size:13px;">🚀 Open App</a>'
-                    )
-                else:
-                    links.append(
-                        f'🌐 <a href="{pub_url}" target="_blank" style="color:#a78bfa;">'
-                        f'{pub_url.replace("https://","")}</a>'
-                    )
+                links.append(
+                    f'🌐 <a href="{pub_url}" target="_blank" rel="noopener noreferrer" '
+                    f'style="color:#a78bfa;">Open published Netlify site</a>'
+                )
             if pages_url:
                 links.append(
-                    f'🐙 <a href="{pages_url}" target="_blank" style="color:#56d364;">GitHub Pages</a>'
+                    f'🐙 <a href="{pages_url}" target="_blank" rel="noopener noreferrer" '
+                    f'style="color:#56d364;">GitHub Pages</a>'
                 )
             if links:
                 st.markdown(" &nbsp;·&nbsp; ".join(links), unsafe_allow_html=True)
 
         st.divider()
-        st.components.v1.html(preview_html, height=700, scrolling=True)
+        if needs_framework_build:
+            st.info("The embedded preview cannot compile this framework project. Use the GitHub export and Netlify's Git-connected build to preview the compiled app.")
+        else:
+            st.components.v1.html(preview_html, height=700, scrolling=True)
 
 
 # ─── TAB 3 : EDITOR ──────────────────────────
@@ -1366,6 +1746,7 @@ with main_tabs[3]:
                     owner=owner, repo=repo_name, files=dict(vfs.files),
                     branch=target, commit_msg=gh_msg or "⚡ Forge AI — update",
                     create_pr_to=pr_to, enable_pages=gh_pages_on,
+                    private=gh_private,
                     log_fn=lambda m: gh_log_lines.append(m),
                 )
                 active_proj()["github_repo"] = repo_name
@@ -1410,7 +1791,7 @@ with main_tabs[3]:
         with st.expander("Push log", expanded=True):
             st.markdown(
                 '<div class="build-log">'
-                + "<br>".join(f"› {l}" for l in st.session_state["gh_log"])
+                + "<br>".join("› " + html_lib.escape(str(line)) for line in st.session_state["gh_log"])
                 + "</div>",
                 unsafe_allow_html=True,
             )
@@ -1443,6 +1824,6 @@ with main_tabs[4]:
                 f'<div style="background:{color};border-radius:8px;padding:10px 14px;'
                 f'margin:6px 0;font-family:IBM Plex Mono,monospace;font-size:13px;'
                 f'color:#e8e6e3;text-align:{align};">'
-                f'{icon}&nbsp;&nbsp;{text}</div>',
+                f'{icon}&nbsp;&nbsp;{html_lib.escape(str(text))}</div>',
                 unsafe_allow_html=True,
             )
