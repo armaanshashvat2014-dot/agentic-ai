@@ -863,11 +863,28 @@ def validate_agent_actions(actions: list, allowed_paths=None) -> list:
     return validated
 
 
+def project_requires_framework_build(files: dict) -> bool:
+    if "dist/index.html" in files or "build/index.html" in files:
+        return False
+    try:
+        package = json.loads(files.get("package.json", "{}"))
+    except Exception:
+        return False
+    scripts = package.get("scripts") or {}
+    has_framework_source = (
+        any(path.startswith("src/") and path.endswith((".tsx", ".ts", ".jsx")) for path in files)
+        or any(path.startswith("vite.config.") for path in files)
+    )
+    return bool(scripts.get("build") and has_framework_source)
+
+
 def inspect_project_files(files: dict) -> list:
     warnings = []
     entries = ("index.html", "public/index.html", "src/main.tsx", "src/main.jsx")
     if files and not any(path in files for path in entries):
         warnings.append("No obvious application entry point was found.")
+    if project_requires_framework_build(files):
+        warnings.append("Framework source needs npm run build before direct Netlify ZIP publishing.")
     if "package.json" in files:
         try:
             package = json.loads(files["package.json"])
@@ -1534,10 +1551,14 @@ with main_tabs[1]:
         proj = active_proj()
         pub_url = proj.get("published_url")
         pages_url = proj.get("github_pages_url")
+        needs_framework_build = project_requires_framework_build(vfs.files)
+        if needs_framework_build:
+            st.warning("This project contains framework source that must be compiled first. Push it to GitHub and connect the repository to Netlify; direct ZIP publishing is disabled to prevent a broken deployment.")
 
         c1, c2, c3, c4 = st.columns([2, 2, 2, 4])
         with c1:
-            if st.button("🌐 Publish to Netlify", type="primary", use_container_width=True):
+            if st.button("🌐 Publish to Netlify", type="primary", use_container_width=True,
+                         disabled=needs_framework_build):
                 if not netlify_token:
                     st.error("Add your Netlify personal access token above.")
                 elif not vfs.list_files():
@@ -1584,7 +1605,10 @@ with main_tabs[1]:
                 st.markdown(" &nbsp;·&nbsp; ".join(links), unsafe_allow_html=True)
 
         st.divider()
-        st.components.v1.html(preview_html, height=700, scrolling=True)
+        if needs_framework_build:
+            st.info("The embedded preview cannot compile this framework project. Use the GitHub export and Netlify's Git-connected build to preview the compiled app.")
+        else:
+            st.components.v1.html(preview_html, height=700, scrolling=True)
 
 
 # ─── TAB 3 : EDITOR ──────────────────────────
