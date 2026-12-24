@@ -919,41 +919,42 @@ accessibility, performance, and security before responding. Never include secret
 # ─────────────────────────────────────────────
 # PUBLISH
 # ─────────────────────────────────────────────
-def publish_netlify(vfs: VirtualFS) -> dict:
-    z = vfs.to_zip()
+def publish_netlify(vfs: VirtualFS, token: str, site_id: str | None = None) -> dict:
+    if not token or not token.strip():
+        raise ValueError("Enter a Netlify personal access token to publish.")
+    if not vfs.list_files():
+        raise ValueError("There are no project files to publish.")
+    archive = vfs.to_zip()
+    if not archive:
+        raise ValueError("The project archive is empty.")
 
-    # Try raw ZIP POST
-    try:
-        r = requests.post(
-            "https://api.netlify.com/api/v1/sites",
-            headers={"Content-Type": "application/zip"},
-            data=z, timeout=60,
-        )
-        if r.status_code in (200, 201):
-            d = r.json()
-            sub = d.get("subdomain") or d.get("id", "app")
-            return {"url": f"https://{sub}.netlify.app", "method": "Netlify"}
-    except Exception:
-        pass
+    headers = {
+        "Authorization": f"Bearer {token.strip()}",
+        "Content-Type": "application/zip",
+        "User-Agent": "Forge-AI-App-Builder",
+    }
+    endpoint = (
+        f"https://api.netlify.com/api/v1/sites/{site_id}/deploys"
+        if site_id else "https://api.netlify.com/api/v1/sites"
+    )
+    response = requests.post(endpoint, headers=headers, data=archive, timeout=120)
+    if not response.ok:
+        raise RuntimeError(f"Netlify API returned {response.status_code}: {response.text[:1200]}")
 
-    # Try multipart
-    try:
-        r = requests.post(
-            "https://api.netlify.com/api/v1/sites",
-            files={"zip": ("project.zip", z, "application/zip")},
-            timeout=60,
-        )
-        if r.status_code in (200, 201):
-            d = r.json()
-            sub = d.get("subdomain") or d.get("id", "app")
-            return {"url": f"https://{sub}.netlify.app", "method": "Netlify"}
-    except Exception:
-        pass
-
-    # Fallback: data URI
-    html = vfs.to_single_html()
-    b64 = base64.b64encode(html.encode()).decode()
-    return {"url": f"data:text/html;base64,{b64}", "method": "data-uri", "html": html}
+    data = response.json()
+    returned_site_id = data.get("site_id") or data.get("id") or site_id
+    url = data.get("ssl_url") or data.get("url") or data.get("deploy_url")
+    if not url and data.get("subdomain"):
+        url = f"https://{data['subdomain']}.netlify.app"
+    if not returned_site_id or not url:
+        raise RuntimeError("Netlify accepted the upload but did not return a site ID and URL.")
+    return {
+        "url": url,
+        "site_id": returned_site_id,
+        "deploy_id": data.get("deploy_id") or data.get("id"),
+        "method": "Netlify API",
+        "admin_url": data.get("admin_url"),
+    }
 
 
 # ─────────────────────────────────────────────
@@ -975,6 +976,7 @@ def _new_proj_data(name="untitled") -> tuple[str, dict]:
         "vfs_root": tempfile.mkdtemp(prefix=f"forge_{pid}_"),
         "published_url": None,
         "published_method": None,
+        "netlify_site_id": None,
         "scrape_cache": {},
         "github_repo": "",
         "github_branch": "main",
@@ -999,6 +1001,7 @@ def init_state():
                 p.setdefault("last_preview_html", None)
                 p.setdefault("published_url", None)
                 p.setdefault("published_method", None)
+                p.setdefault("netlify_site_id", None)
                 p.setdefault("scrape_cache", {})
                 p.setdefault("github_repo", "")
                 p.setdefault("github_branch", "main")
@@ -1030,6 +1033,7 @@ def init_state():
     st.session_state.setdefault("selected_file", None)
     st.session_state.setdefault("last_scrape_url", "")
     st.session_state.setdefault("github_token", "")
+    st.session_state.setdefault("netlify_token", os.getenv("NETLIFY_AUTH_TOKEN", ""))
     st.session_state.setdefault("gh_log", [])
 
 
@@ -1197,7 +1201,7 @@ with st.sidebar:
         for k in ("history", "chat_history", "build_log"):
             active_proj()[k] = []
         for k in ("last_preview_html", "published_url", "published_method",
-                  "github_pages_url", "github_last_push"):
+                  "netlify_site_id", "github_pages_url", "github_last_push"):
             active_proj()[k] = None
         active_proj()["scrape_cache"] = {}
         st.session_state["selected_file"] = None
@@ -1411,37 +1415,48 @@ with main_tabs[0]:
 
 # ─── TAB 2 : PREVIEW ─────────────────────────
 with main_tabs[1]:
-    preview_html = active_proj().get("last_preview_html")
+    netlify_token = st.text_input(
+        "Netlify personal access token",
+        type="password",
+        value=st.session_state.get("netlify_token", os.getenv("NETLIFY_AUTH_TOKEN", "")),
+        placeholder="Paste a Netlify token",
+        help="Create a token in Netlify user settings. It stays in this session and is sent only to Netlify.",
+        key="netlify_token_input",
+    )
+    st.session_state["netlify_token"] = netlify_token
+    st.caption("Direct ZIP publishing expects deploy-ready static files. For React/Vite projects, export to GitHub and connect that repository to Netlify so Netlify can run the build command.")
 
+    preview_html = active_proj().get("last_preview_html")
     if not preview_html:
         st.info("Build something first — the live preview will appear here.")
     else:
-        proj       = active_proj()
-        pub_url    = proj.get("published_url")
-        pub_method = proj.get("published_method", "")
-        pages_url  = proj.get("github_pages_url")
+        proj = active_proj()
+        pub_url = proj.get("published_url")
+        pages_url = proj.get("github_pages_url")
 
         c1, c2, c3, c4 = st.columns([2, 2, 2, 4])
-
         with c1:
-            if st.button("🌐 Publish", type="primary", use_container_width=True,
-                         help="Deploy to Netlify (free random domain)"):
-                if not vfs.list_files():
+            if st.button("🌐 Publish to Netlify", type="primary", use_container_width=True):
+                if not netlify_token:
+                    st.error("Add your Netlify personal access token above.")
+                elif not vfs.list_files():
                     st.error("Nothing to publish.")
                 else:
-                    with st.spinner("Publishing to Netlify…"):
+                    with st.spinner("Publishing securely to Netlify…"):
                         try:
-                            res = publish_netlify(vfs)
-                            proj["published_url"]    = res["url"]
-                            proj["published_method"] = res["method"]
+                            result = publish_netlify(
+                                vfs, netlify_token, proj.get("netlify_site_id")
+                            )
+                            proj["published_url"] = result["url"]
+                            proj["published_method"] = result["method"]
+                            proj["netlify_site_id"] = result["site_id"]
                             persist_projects()
-                            if res["method"] == "data-uri":
-                                st.warning("Netlify unavailable — packaged as portable link.")
-                            else:
-                                st.success(f"Live at [{res['url']}]({res['url']})")
-                                st.balloons()
-                        except Exception as e:
-                            st.error(f"Publish failed: {e}")
+                            st.success(f"Published: {result['url']}")
+                            if result.get("admin_url"):
+                                st.markdown(f"[Open Netlify site settings]({result['admin_url']})")
+                            st.balloons()
+                        except Exception as exc:
+                            st.error(f"Netlify publish failed: {exc}")
 
         with c2:
             st.download_button("⬇️ HTML", data=preview_html,
@@ -1455,21 +1470,14 @@ with main_tabs[1]:
         with c4:
             links = []
             if pub_url:
-                if pub_method == "data-uri":
-                    links.append(
-                        f'<a href="{pub_url}" target="_blank" '
-                        f'style="display:inline-block;background:linear-gradient(135deg,#7c6af7,#a78bfa);'
-                        f'color:#fff;text-decoration:none;border-radius:6px;padding:6px 14px;'
-                        f'font-family:Syne,sans-serif;font-weight:700;font-size:13px;">🚀 Open App</a>'
-                    )
-                else:
-                    links.append(
-                        f'🌐 <a href="{pub_url}" target="_blank" style="color:#a78bfa;">'
-                        f'{pub_url.replace("https://","")}</a>'
-                    )
+                links.append(
+                    f'🌐 <a href="{pub_url}" target="_blank" rel="noopener noreferrer" '
+                    f'style="color:#a78bfa;">Open published Netlify site</a>'
+                )
             if pages_url:
                 links.append(
-                    f'🐙 <a href="{pages_url}" target="_blank" style="color:#56d364;">GitHub Pages</a>'
+                    f'🐙 <a href="{pages_url}" target="_blank" rel="noopener noreferrer" '
+                    f'style="color:#56d364;">GitHub Pages</a>'
                 )
             if links:
                 st.markdown(" &nbsp;·&nbsp; ".join(links), unsafe_allow_html=True)
